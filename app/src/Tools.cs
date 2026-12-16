@@ -48,7 +48,7 @@ namespace ReachCode
             return Path.GetFullPath(path);
         }
 
-        static string Rel(string full, string project)
+        internal static string Rel(string full, string project)
         {
             if (!string.IsNullOrEmpty(project))
             {
@@ -318,7 +318,7 @@ namespace ReachCode
             return ToolResult.Ok(sb.ToString());
         }
 
-        static IEnumerable<string> Walk(string root, int maxFiles)
+        internal static IEnumerable<string> Walk(string root, int maxFiles)
         {
             var stack = new Stack<string>();
             stack.Push(root);

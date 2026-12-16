@@ -127,7 +127,7 @@ namespace ReachCode
 
         // ---------------------------------------------------------------- the helper agent ("task")
         static readonly SemaphoreSlim agentLock = new SemaphoreSlim(1, 1);
-        public static readonly string[] AgentTools = { "read_file", "list_dir", "glob", "grep", "run_command" };
+        public static readonly string[] AgentTools = { "read_file", "list_dir", "glob", "grep", "run_command", "search_project" };
         const int AgentMaxSteps = 25;
 
         public static Dictionary<string, object> TaskToolSpec()
@@ -135,7 +135,7 @@ namespace ReachCode
             return Json.D("name", "task",
                 "description", "Start a helper agent with its own fresh context for a self-contained piece of read-only work in the project: " +
                     "finding where something is done, reading many files to answer a question about the code, or surveying a folder. " +
-                    "It can read files, list folders, search (glob, grep) and run read-only commands; it can't change anything. " +
+                    "It can read files, list folders, search (glob, grep, search_project) and run read-only commands; it can't change anything. " +
                     "It sees nothing of this chat, so give it a complete brief. Use it when the work would fill this chat with file " +
                     "contents you won't need afterwards. One helper at a time. It returns its report as the result.",
                 "inputSchema", Json.D("type", "object", "required", new[] { "description", "prompt" }, "properties", Json.D(
@@ -236,6 +236,7 @@ namespace ReachCode
                     case "list_dir": return Tools.ListDir(args, project);
                     case "glob": return Tools.Glob(args, project);
                     case "grep": return Tools.Grep(args, project);
+                    case "search_project": return Search.Run(args, project, Search.Near);
                     case "run_command": return Tools.RunCommand(args, project, stopped, null);
                 }
             }

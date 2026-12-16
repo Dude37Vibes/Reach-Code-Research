@@ -13,6 +13,14 @@ Authors are named exactly as each project's own licence file or package page nam
 | Qwen3.6-35B-A3B-Fable-5-Distill (the fine-tune it is based on) | armand0e | [huggingface.co/armand0e/Qwen3.6-35B-A3B-Fable-5-Distill](https://huggingface.co/armand0e/Qwen3.6-35B-A3B-Fable-5-Distill) ([author](https://huggingface.co/armand0e)) | Apache-2.0 |
 | Qwen3.6-35B-A3B (the base model) | Qwen | [huggingface.co/Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) ([Qwen](https://huggingface.co/Qwen)) | Apache-2.0 |
 
+## Search by meaning (optional)
+
+Downloaded only when an admin switches it on on the Account page. It runs on the processor.
+
+| What | By | Link | Licence |
+|---|---|---|---|
+| nomic-embed-text-v1.5, Q8_0 GGUF | Nomic AI | [huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF) | Apache-2.0 |
+
 ## Running the model
 
 | What | By | Link | Licence |

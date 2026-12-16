@@ -294,7 +294,7 @@ namespace ReachCode
         }
 
         // The list never changes while the app runs, so a chat's tools are the same from its first message to its last.
-        public static readonly string[] ToolNames = { "read_file", "write_file", "edit_file", "multi_edit", "list_dir", "glob", "grep", "run_command", "command_output", "stop_command", "todo_write", "task" };
+        public static readonly string[] ToolNames = { "read_file", "write_file", "edit_file", "multi_edit", "list_dir", "glob", "grep", "run_command", "command_output", "stop_command", "todo_write", "search_project", "task" };
         static List<object> toolList;
         static List<object> ToolList()
         {
@@ -327,6 +327,11 @@ namespace ReachCode
                     "path", Json.D("type", "string", "description", "The file to change."),
                     "edits", Json.D("type", "array", "items", Json.D("type", "object", "required", new[] { "old_text", "new_text" }, "properties", Json.D(
                         "old_text", Json.D("type", "string"), "new_text", Json.D("type", "string"), "replace_all", Json.D("type", "boolean"))))))));
+            list.Add(Json.D("name", "search_project",
+                "description", "Find files in the project by what they are, when you don't know the exact name or words, e.g. \"old brick wall texture\", \"rain sound\" or \"where are passwords checked\". Looks at every file's name and folder, also files without text (textures, models, sounds, maps), and at the text in files. For exact names or text use glob and grep.",
+                "inputSchema", Json.D("type", "object", "required", new[] { "query" }, "properties", Json.D(
+                    "query", Json.D("type", "string"), "path", Json.D("type", "string", "description", "Folder to search (default: project)"),
+                    "limit", Json.D("type", "integer", "description", "Default 15")))));
             list.Add(TaskToolSpec());                                   // 2.1: the helper agent, last so the earlier tools keep their place
             list.AddRange(Addons.ToolSpecs());                          // installed add-ons, after Reach's own
             toolList = list;
@@ -376,6 +381,7 @@ namespace ReachCode
                 case "list_dir": r = Tools.ListDir(args, project); break;
                 case "glob": r = Tools.Glob(args, project); break;
                 case "grep": r = Tools.Grep(args, project); break;
+                case "search_project": r = Search.Run(args, project, Search.Near); break;
                 case "run_command":
                     {
                         r = Tools.RunCommand(args, project, () => Interlocked.Read(ref stopEpoch) != epoch, null);

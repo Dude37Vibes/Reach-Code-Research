@@ -17,6 +17,7 @@ import reachdata  # noqa: E402
 import pagecheck  # noqa: E402  (the chat page self-test)
 import updater  # noqa: E402  (Reach Server's own updates)
 import depth  # noqa: E402  (quick or deep web search)
+import meaning  # noqa: E402
 
 LISTEN = ("0.0.0.0", int(os.environ.get("REACH_GATEWAY_PORT", "8080")))     # test copies use other ports
 UPSTREAM = ("127.0.0.1", int(os.environ.get("REACH_UPSTREAM_PORT", "8081")))
@@ -1576,6 +1577,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif f.get("action") == "depth":
                 depth.set_default(user, f.get("depth"))
                 msg = "Saved."
+            elif f.get("action") == "meaning" and admin:
+                meaning.switch(f.get("on") == "1", log)
+                msg = "Saved."
             elif f.get("action") == "addons" and admin:
                 updater.addons_answered()
                 msg = "Saved."
@@ -1706,6 +1710,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                            (("ask", "ask me: quick or deep"), ("quick", "always quick"), ("deep", "always deep")))
                  + '</select></label> <button>Save</button></form>')
         body += fit_html()
+        body += meaning.page_html(html.escape, admin)
         body += updater.page_html(html.escape, admin)
         return self.send_html(page("Account", body, user))
 
@@ -2027,6 +2032,8 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             return self.send_json({"error": "missing header"}, 403)
         if sub == "selftest":
             return self.send_json(pagecheck.PAGE_CHECK)
+        if sub == "rank" and self.command == "POST":   # the Reach App's project search
+            return self.rank(json.loads(self.body() or b"{}"))
         if sub == "depth":   # quick or deep: the buttons and the progress line
             chat = (query.get("chat") or [""])[0]
             if self.command == "POST":
@@ -2364,10 +2371,24 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 body += f"<section><pre>{html.escape(j.summary())}</pre>{stop}</section>"
         return self.send_html(page("Research jobs", body, user))
 
+    def rank(self, obj):
+        """How near texts are to a question in meaning; scores is null when that search is off."""
+        texts = obj.get("texts")
+        if not isinstance(texts, list) or len(texts) > 50000:
+            return self.send_json({"error": "texts must be a list of at most 50000"}, 400)
+        try:
+            scores = meaning.rank(str(obj.get("query") or ""), texts)
+        except (OSError, RuntimeError, ValueError) as e:
+            log("search by meaning:", type(e).__name__, e)
+            scores = None
+        return self.send_json({"scores": scores})
+
     def internal(self, sub):
         if self.client_address[0] != "127.0.0.1" or not hmac.compare_digest(self.headers.get("X-Reach-Internal", ""), INTERNAL_KEY):
             return self.send_json({"error": "forbidden"}, 403)
         obj = json.loads(self.body() or b"{}")
+        if sub == "rank":
+            return self.rank(obj)
         user, chat = obj.get("user") or "local", obj.get("chat") or "unsorted"
         label = chat_name(user, chat) or chat
         with JOBS_LOCK:
@@ -2686,6 +2707,16 @@ def main():
     log(f"Reach gateway on http://{LISTEN[0]}:{LISTEN[1]} -> model server {UPSTREAM[0]}:{UPSTREAM[1]}")
     if os.environ.get("REACH_NO_SCHEDULER") != "1":   # test copies never run scheduled tasks
         threading.Thread(target=scheduler_loop, daemon=True, name="scheduler").start()
+    with open(os.path.join(DATA, "gateway.port"), "w", encoding="utf-8") as f:   # for the tool servers
+        f.write(str(LISTEN[1]))
+
+    def all_texts():
+        for (name,) in store.q("select name from users"):
+            yield from (it["text"] for it in reachdata.mem_load(name)["items"] if not it.get("pending"))
+            yield from (r[3] for r in nbcore.book_texts(name))
+            yield from (r[5] for r in reachdata.chat_texts(name))
+    threading.Thread(target=meaning.loop, args=(lambda: not BUSY and running_job() is None and not SCHED_RUNNING, all_texts, log),
+                     daemon=True, name="meaning").start()
     threading.Thread(target=slot_watchdog, daemon=True, name="slot-watchdog").start()   # hang fix: logging only
     threading.Thread(target=page_self_test_loop, daemon=True, name="page-self-test").start()
     threading.Thread(target=reach_backup.loop, args=(lambda: not BUSY and running_job() is None and not SCHED_RUNNING

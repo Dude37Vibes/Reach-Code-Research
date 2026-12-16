@@ -513,6 +513,37 @@ def reindex(user):
     return db
 
 
+def book_texts(user, here=None):
+    """[(book folder, kind, ref, text)] of the account's own notebooks, long texts in pieces, for search by meaning."""
+    import meaning
+    db = reindex(user)
+    rows = db.execute("select book, kind, ref, body from docs where owner = ?", (safe_id(user, "local"),)).fetchall()
+    db.close()
+    private = {b: read_json(os.path.join(b, "meta.json"), {}).get("private_to_chat") for b in {r[0] for r in rows}}
+    return [(book, kind, ref, c) for book, kind, ref, body in rows if not private[book] or book == here for c in meaning.chunks(body)]
+
+
+def search_meaning(user, query, rank, limit=15, here=None):
+    """search_all by words and meaning together; None when search by meaning is off."""
+    import meaning
+    rows = book_texts(user, here)
+    near = rank(query, [r[3] for r in rows]) if rows else None
+    if near is None:
+        return None
+    out, seen = [], set()
+    for _, i in meaning.best(query, [r[3] for r in rows], near):
+        book, kind, ref, text = rows[i]
+        if (book, kind, ref) in seen:
+            continue
+        seen.add((book, kind, ref))
+        meta = read_json(os.path.join(book, "meta.json"), {})
+        out.append({"notebook": meta.get("name", os.path.basename(book)), "notebook_id": os.path.basename(book), "kind": kind, "ref": ref,
+                    "snippet": " ".join(text.split())[:300]})
+        if len(out) >= limit:
+            break
+    return out
+
+
 def search_all(user, query, limit=15, here=None):
     """Search the account's own notebooks. Shared notebooks, and notebooks private to another chat, are left out."""
     db = reindex(user)

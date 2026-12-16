@@ -63,6 +63,16 @@
       "when": "always"
     },
     {
+      "id": "search-model",
+      "name": "nomic-embed-text-v1.5.Q8_0.gguf (nomic-ai/nomic-embed-text-v1.5-GGUF), for search by meaning",
+      "url": "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/0188c9bf409793f810680a5a431e7b899c46104c/nomic-embed-text-v1.5.Q8_0.gguf",
+      "size": 146146432,
+      "sha256": "3e24342164b3d94991ba9692fdc0dd08e3fd7362e0aacc396a9a5c54a544c3b7",
+      "licence": "Apache-2.0",
+      "save_as": "%DATA%\\models\\search-model.gguf",
+      "when": "switched-on"
+    },
+    {
       "id": "docker",
       "name": "Docker Desktop installer (optional: web search, deep research, page and PDF reading, browser, code sandbox)",
       "url": "https://desktop.docker.com/win/main/amd64/Docker%20Desktop%20Installer.exe",

@@ -106,7 +106,9 @@ def notebook_call(name, args):
     if name == "check_searched":
         return nbcore.check_searched(path, args.get("query"), args.get("url"))
     if name == "search_all":
-        hits = nbcore.search_all(user, args["query"], here=path)
+        hits = nbcore.search_meaning(user, args["query"], near, here=path)
+        if hits is None:
+            hits = nbcore.search_all(user, args["query"], here=path)
         if not hits:
             return "Nothing found in any notebook."
         return "\n".join(f"- [{h['notebook']}] ({h['kind']} {h['ref']}): {h['snippet']}" for h in hits)
@@ -455,10 +457,23 @@ JOBS_TOOLS = [
 def internal(path, payload):
     with open(os.path.join(DATA_DIR, "internal.key"), encoding="utf-8") as f:
         key = f.read().strip()
-    req = urllib.request.Request("http://127.0.0.1:8080/reach/internal/" + path, data=json.dumps(payload).encode(),
+    try:
+        with open(os.path.join(DATA_DIR, "gateway.port"), encoding="utf-8") as f:
+            port = int(f.read())
+    except (OSError, ValueError):
+        port = 8080
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/reach/internal/" + path, data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json", "X-Reach-Internal": key}, method="POST")
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.loads(r.read().decode())
+
+
+def near(query, texts):
+    """How near each text is in meaning, or None when that search is off or not answering (words still work)."""
+    try:
+        return internal("rank", {"query": query, "texts": texts}).get("scores")
+    except (OSError, ValueError):
+        return None
 
 
 def jobs_call(name, args):
@@ -724,6 +739,8 @@ MEMORY_TOOLS = [
      {"id": {"type": "string"}, "text": {"type": "string"}}, ["id", "text"]),
     ("delete", "Forget a remembered item by its id (like m3), for example when it is wrong or the user asks you to forget it.",
      {"id": {"type": "string"}}, ["id"]),
+    ("search", "Look through everything you remember about the user, also older items that no longer fit in the list shown at the start of the chat.",
+     {"query": {"type": "string"}}, ["query"]),
 ]
 
 
@@ -752,6 +769,9 @@ def memory_call(name, args):
         if name == "delete":
             reachdata.mem_delete(user, args.get("id"))
             return f"Forgot [{args.get('id')}]."
+        if name == "search":
+            found = reachdata.mem_search(user, args.get("query"), near)
+            return "\n".join(f"- [{it['id']}] {it['text']}" for it in found) or "Nothing remembered about that."
     except ValueError as e:
         raise ToolError(str(e))
     raise ToolError("unknown tool")
@@ -770,7 +790,9 @@ def chats_call(name, args):
     user, chat, path = ctx_of(args)
     try:
         if name == "search":
-            hits = reachdata.chats_search(user, args.get("query"), exclude=chat)
+            hits = reachdata.chats_meaning(user, args.get("query"), near, exclude=chat)
+            if hits is None:
+                hits = reachdata.chats_search(user, args.get("query"), exclude=chat)
             if not hits:
                 return "No earlier chat matches. Try other words (names, synonyms)."
             return "\n\n".join(f"- \"{h['title']}\" ({h['date']}, {h['messages']} messages, id {h['id']})\n  " +

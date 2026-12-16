@@ -22,6 +22,7 @@ Each release also has `manifest.json`, which lists the size and SHA-256 of both 
 - **Research**: just a browser. Open `http://<server-pc>:8080` on any phone, tablet or computer at home, sign in, and ask. Reach searches the web, reads pages and PDFs, runs deep research jobs, keeps a notebook per chat and remembers what you ask it to.
   - **Quick or deep:** when a question first needs the web, two buttons ask how far to go. *Quick* uses at most 4 searches and 4 pages and stops as soon as the sources agree. *Deep* checks many sources and shows what it is doing. Say "quick" or "thoroughly" in your question, or set a default on the Account page, and it doesn't ask.
   - **Open sources, no key needed:** papers and books (Crossref, DOAJ), the Library of Congress, the saved copies of a page or a whole site (Internet Archive, Common Crawl), and free CC0 textures, 3D models and skies from Poly Haven.
+  - **Search by meaning (optional):** an admin can switch it on on the Account page (one 146 MB download). Memory, notebooks, earlier chats and project files are then also found when they use other words than your question. It runs on the processor and uses no graphics memory.
 - **Coding**: install the Reach App on the computer you work on, point it at the server, choose a project folder, and Reach works in it: reading, editing, running commands and tests, with your approval as you choose (ask every time, accept edits, auto, or plan first).
 
 ## What Reach is not

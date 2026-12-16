@@ -450,6 +450,55 @@ def chat_is_private(user, cid):
     return nbcore.is_private(nbcore.nb_dir(user, cid))
 
 
+def chat_texts(user, exclude=None):
+    """[(id, title, date, messages, role, text)] of the user's earlier chats, long messages in pieces, for search by meaning."""
+    import meaning
+    con = _db()
+    try:
+        rows = con.execute("select id, name, last_modified, data from convs where user=? collate nocase", (user,)).fetchall()
+    finally:
+        con.close()
+    out = []
+    for cid, name, lm, data in rows:
+        if cid == exclude or chat_is_private(user, cid):
+            continue
+        try:
+            obj = json.loads(data)
+        except ValueError:
+            continue
+        msgs = _branch(obj)
+        title = name or (obj.get("conversation") or {}).get("name") or "Untitled chat"
+        when = time.strftime("%Y-%m-%d", time.localtime((lm or 0) / (1000 if (lm or 0) > 1e11 else 1)))
+        parts = [(m["role"], c) for m in msgs for c in meaning.chunks(_msg_text(m), most=12)]
+        out += [(cid, title, when, len(msgs), role, f"{title}: {c}") for role, c in parts[:120]]
+    return out
+
+
+def chats_meaning(user, query, rank, exclude=None, limit=8):
+    """chats_search by words and meaning together; None when search by meaning is off."""
+    import meaning
+    rows = chat_texts(user, exclude)
+    near = rank(query, [r[5] for r in rows]) if rows else None
+    if near is None:
+        return None
+    hits = {}
+    for _, i in meaning.best(query, [r[5] for r in rows], near):
+        cid, title, when, n, role, text = rows[i]
+        if cid not in hits and len(hits) >= limit:
+            continue
+        h = hits.setdefault(cid, {"id": cid, "title": title, "date": when, "messages": n, "snippets": []})
+        if len(h["snippets"]) < 3:
+            h["snippets"].append(f"{role}: {' '.join(text[len(title) + 2:].split())[:340]}")
+    return list(hits.values())
+
+
+def mem_search(user, query, rank, limit=12):
+    import meaning
+    items = [it for it in mem_load(user)["items"] if not it.get("pending")]
+    texts = [it["text"] for it in items]
+    return [items[i] for _, i in meaning.best(query, texts, rank(query, texts) if texts else None)[:limit]]
+
+
 def chats_search(user, query, exclude=None, limit=8):
     words = [w for w in re.findall(r"\w+", str(query or "").lower()) if len(w) > 1]
     if not words:
