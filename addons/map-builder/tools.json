@@ -21,7 +21,7 @@
   },
   {
     "name": "map_compile",
-    "description": "CS2 map builder: compiles an exported map with the CS2 Workshop Tools, so it can be played with 'map <name>' in the CS2 console. Takes from seconds to many minutes. lighting false skips the light bake: fast, for checking shapes only. The bake needs a graphics card with ray tracing; without one Reach compiles the map without it and says so.",
+    "description": "CS2 map builder: compiles an exported map with the CS2 Workshop Tools, so it can be played with 'map <name>' in the CS2 console. Takes from seconds to many minutes. lighting false skips the light bake: fast, for checking shapes only. The bake needs a graphics card with ray tracing; without one Reach compiles the map without it and makes a folder that bakes it on another PC.",
     "inputSchema": {"type": "object", "required": ["addon", "map"], "properties": {"addon": {"type": "string"}, "map": {"type": "string"}, "lighting": {"type": "boolean"}}}
   }
 ]

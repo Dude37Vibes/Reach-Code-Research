@@ -44,7 +44,7 @@ namespace ReachCode
                         return ToolResult.Ok("Blender's 3D view (" + from + (from == "t" || from == "ct" ? "; zones and markers hidden" : "; T buy zone orange, CT buy zone blue, bomb site A red, B purple, spawns and lamps yellow") + "):\ndata:image/png;base64," + Json.Str(r, "png"));
                     }
                 case "map_export": return Export(a, project, stopped);
-                case "map_compile": return Compile(a, stopped);
+                case "map_compile": return Compile(a, project, stopped);
             }
             return ToolResult.Err("Unknown tool: " + tool);
         }
@@ -192,7 +192,22 @@ namespace ReachCode
             finally { try { File.Delete(temp); } catch { } }
         }
 
-        static ToolResult Compile(Dictionary<string, object> a, Func<bool> stopped)
+        /// <summary>A folder in the project that bakes the lighting on another PC with one double-click, or null.</summary>
+        static string BakeFolder(string project, string map, string vmap, string vpk)
+        {
+            try
+            {
+                var to = Paths.Dir(Path.Combine(project, map + "-lighting"));
+                foreach (var f in new[] { "bake-lighting.ps1", "START-HERE.cmd" }) File.Copy(Path.Combine(Addons.Folder(Id), f), Path.Combine(to, f), true);
+                foreach (var old in Directory.GetFiles(to, "*.vmap")) File.Delete(old);
+                File.Copy(vmap, Path.Combine(to, map + ".vmap"), true);
+                File.WriteAllText(Path.Combine(to, "where-it-goes.txt"), vpk + "\r\n");
+                return to;
+            }
+            catch (Exception e) { Log.W("bake folder: " + e.Message); return null; }
+        }
+
+        static ToolResult Compile(Dictionary<string, object> a, string project, Func<bool> stopped)
         {
             string cs2, addon, map;
             var bad = Target(a, out cs2, out addon, out map);
@@ -203,7 +218,7 @@ namespace ReachCode
             bool light = Json.Bool(a, "lighting", true);
             var bin = Path.Combine(cs2, @"game\bin\win64");
             // visibility is left out: a small map doesn't need it
-            var args = "-fshallow -unbufferedio -noassert -nompi -nop4 -i \"" + vmap + "\" -world -phys" +
+            var args = "-fshallow -unbufferedio -noassert -nompi -nop4 -i \"" + vmap + "\" -world -phys -nav" +
                        (light ? " -bakelighting -lightmapMaxResolution 512 -lightmapVRadQuality 0" : "");
             var began = DateTime.UtcNow.AddSeconds(-2);
             var text = new StringBuilder();
@@ -232,9 +247,12 @@ namespace ReachCode
                     var keep = Path.Combine(Paths.Local, "maps", map + "-compile-lighting.log");
                     try { File.Copy(logFile, keep, true); } catch { }
                     var plain = new Dictionary<string, object>(a); plain["lighting"] = false;
-                    var second = Compile(plain, stopped);
+                    var second = Compile(plain, project, stopped);
+                    var folder = BakeFolder(project, map, vmap, vpk);
                     return new ToolResult { IsError = second.IsError, Text = "The lighting could not be baked: CS2's tool needs a graphics card with ray tracing, and it says this PC's card or driver can't do that. " +
-                        "Trying again here won't help. A PC with such a card and the Workshop Tools can bake it from the same .vmap file. Log: " + keep + "\nReach compiled the map without baked lighting instead:\n" + second.Text };
+                        "Trying again here won't help. " + (folder == null ? "A PC with such a card and the Workshop Tools can bake it from the same .vmap file." :
+                        "Another PC with such a card can, with Counter-Strike 2 and the Workshop Tools but without Reach: the user copies the folder " + folder +
+                        " there, stops Reach Server if it runs there, double-clicks \"START-HERE.cmd\", and copies the finished " + map + ".vpk back over " + vpk + ".") + " Log: " + keep + "\nReach compiled the map without baked lighting instead:\n" + second.Text };
                 }
                 bool made = File.Exists(vpk) && File.GetLastWriteTimeUtc(vpk) >= began;
                 bool good = p.ExitCode == 0 && made;

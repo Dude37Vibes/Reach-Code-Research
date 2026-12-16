@@ -16,6 +16,7 @@ import uuid
 FORMAT = 35                 # the layout written here; not the newest number, which would promise newer fields
 DEFAULT_MATERIAL = "materials/dev/reflectivity_30.vmat"
 TRIGGER_MATERIAL = "materials/tools/toolstrigger.vmat"
+LIGHTMAP_MATERIAL = "materials/tools/toolslightmapres.vmat"
 TEXTURE_SCALE = 0.25
 TEXTURE_SIZE = 512.0        # used for the first texture coordinates only; Hammer works them out again from the axes
 

@@ -318,6 +318,20 @@ def add_sky(ents):
                                "skycolor": "200 220 255", "skyintensity": "1.0"}})
 
 
+def add_helpers(meshes, ents):
+    """What the compiler wants besides the map itself: where players can walk (for the bots' navigation mesh), and the
+    volume that gets full detail in baked lighting."""
+    if not any(e["class"] == "point_nav_walkable" for e in ents):
+        ents += [{"class": "point_nav_walkable", "origin": e["origin"], "props": {}} for e in ents if e["class"] in TEAM_OF]
+    if any(m == vmap.LIGHTMAP_MATERIAL for mesh in meshes for m in mesh["mats"]):
+        return
+    low = [min(v[i] for m in meshes for v in m["verts"]) for i in range(3)]
+    high = [max(v[i] for m in meshes for v in m["verts"]) for i in range(3)]
+    verts = [(x, y, z) for z in (low[2], high[2]) for x, y in ((low[0], low[1]), (high[0], low[1]), (high[0], high[1]), (low[0], high[1]))]
+    faces = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]]
+    meshes.append({"name": "lightmap_volume", "verts": verts, "faces": faces, "mats": [vmap.LIGHTMAP_MATERIAL] * 6})
+
+
 def problems(meshes, ents):
     """What would stop the map from being played, in plain words."""
     count = {}
@@ -555,7 +569,9 @@ def op_export(a):
     warn = problems(meshes, ents)
     if not meshes:
         raise RuntimeError("the Map collection has no blocks to export")
+    blocks = len(meshes)
     add_sky(ents)
+    add_helpers(meshes, ents)
     w = vmap.Writer()
     text = w.write(meshes, ents)
     with open(a["path"], "w", encoding="utf-8", newline="\n") as f:
@@ -564,7 +580,7 @@ def op_export(a):
     if a.get("blend"):
         bpy.ops.wm.save_as_mainfile(filepath=a["blend"], copy=True, check_existing=False)
         saved = a["blend"]
-    return {"blocks": len(meshes), "entities": len(ents), "warnings": warn + placing() + w.notes, "blend": saved}
+    return {"blocks": blocks, "entities": len(ents), "warnings": warn + placing() + w.notes, "blend": saved}
 
 
 OPS = {"status": op_status, "check": op_check, "run": op_run, "view": op_view, "export": op_export}
