@@ -375,7 +375,7 @@ foreach ($p in $tpl.mcpServers.PSObject.Properties) {
     $s = $p.Value
     if ($s.needs_docker -and -not $dockerUp) { continue }
     $cmd = if ($s.command -eq '{{DOCKER}}') { $Docker } else { $Python }
-    $args_ = @($s.args | ForEach-Object { $_.Replace('{{APP}}', $App).Replace('{{LDR}}', $Ldr).Replace('{{GATEWAY_PORT}}', "$GatewayPort").Replace('{{CONTEXT}}', "$Context") })
+    $args_ = @($s.args | ForEach-Object { $_.Replace('{{APP}}', $App).Replace('{{DOCKER}}', "$Docker").Replace('{{LDR}}', $Ldr).Replace('{{GATEWAY_PORT}}', "$GatewayPort").Replace('{{CONTEXT}}', "$Context") })
     $servers[$p.Name] = [ordered]@{ command = $cmd; args = $args_; timeout_ms = $s.timeout_ms }
 }
 $mcp = Join-Path $Settings 'mcp.json'
@@ -386,6 +386,12 @@ Stop-ByPidFile $GatewayPid
 Write-Host "Starting the gateway on port $GatewayPort..."
 # cmd's >> keeps the log shared, so the tool helpers can append to it too; the gateway writes its own pid file
 Start-Process -FilePath $env:ComSpec -ArgumentList "/c `"`"$Python`" -u -I `"$App\gateway.py`" >> `"$RD\gateway.log`" 2>&1`"" -WindowStyle Hidden
+
+# the slow tool servers' lists of tools, so the model server has them at once (see mcp_ready.py); quick when they're there
+if ($dockerUp) {
+    Write-Host 'Checking the research tools (longer the first time)...'
+    & $Python -I (Join-Path $App 'mcp_ready.py') --prepare $mcp | Write-Host
+}
 
 # the model server. Start-Fitted handles a failed load; a model that ran and then stopped is started again (with a fresh
 # fit), unless that happens 3 times within a minute of being ready

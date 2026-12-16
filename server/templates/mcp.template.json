@@ -2,8 +2,12 @@
   "_note": "Template: reach-server.ps1 fills in the {{...}} values and leaves out the needs_docker entries when Docker isn't available, then writes <data>\\settings\\mcp.json.",
   "mcpServers": {
     "web": {
-      "command": "{{DOCKER}}",
+      "command": "{{PYTHON}}",
       "args": [
+        "-I",
+        "{{APP}}\\mcp_ready.py",
+        "web",
+        "{{DOCKER}}",
         "exec",
         "-i",
         "-u",
@@ -55,8 +59,12 @@
       "needs_docker": true
     },
     "page": {
-      "command": "{{DOCKER}}",
+      "command": "{{PYTHON}}",
       "args": [
+        "-I",
+        "{{APP}}\\mcp_ready.py",
+        "page",
+        "{{DOCKER}}",
         "exec",
         "-i",
         "-u",
@@ -68,8 +76,12 @@
       "needs_docker": true
     },
     "pdf": {
-      "command": "{{DOCKER}}",
+      "command": "{{PYTHON}}",
       "args": [
+        "-I",
+        "{{APP}}\\mcp_ready.py",
+        "pdf",
+        "{{DOCKER}}",
         "exec",
         "-i",
         "-u",

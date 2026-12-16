@@ -7,7 +7,11 @@ model, so one Exa search could add ~25,000 tokens and overflow the chat.
 This keeps every result, title, link and snippet, and trims only long text
 fields to an excerpt. The model can read any page in full with page_fetch.
 """
+import functools
+import json
+import os
 import sys
+import time
 
 import local_deep_research.mcp.server as server
 from local_deep_research.mcp import run_server
@@ -92,6 +96,46 @@ def _fix_descriptions():
 
 
 _fix_descriptions()
+
+# --- Progress of long research runs ---
+# Each search and page is noted in a small file as it starts; the Reach page shows it (app/depth.py reads it).
+PROGRESS = "/scripts/progress.json"
+_done = {"searches": 0, "pages": 0}
+
+
+def _note(kind, where, what):
+    _done[kind] += 1
+    try:
+        with open(PROGRESS + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({**_done, "kind": kind, "where": where, "what": str(what)[:200], "at": time.time()}, f)
+        os.replace(PROGRESS + ".tmp", PROGRESS)
+    except OSError:
+        pass
+
+
+def _watch_progress():
+    from local_deep_research.content_fetcher.fetcher import ContentFetcher
+    from local_deep_research.web_search_engines.search_engine_base import BaseSearchEngine
+
+    search, fetch = BaseSearchEngine.run, ContentFetcher.fetch
+
+    @functools.wraps(search)
+    def run(self, query, *args, **kwargs):
+        _note("searches", getattr(self, "_engine_name", "") or "searxng", query)
+        return search(self, query, *args, **kwargs)
+
+    @functools.wraps(fetch)
+    def fetch_page(self, url, *args, **kwargs):
+        _note("pages", "", url)
+        return fetch(self, url, *args, **kwargs)
+
+    BaseSearchEngine.run, ContentFetcher.fetch = run, fetch_page
+
+
+try:
+    _watch_progress()
+except (ImportError, AttributeError) as e:      # another version of the research tool: no progress, everything else works
+    print("progress notes are off:", e, file=sys.stderr)
 
 if __name__ == "__main__":
     sys.exit(run_server())

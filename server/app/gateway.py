@@ -16,6 +16,7 @@ import reach_backup  # noqa: E402  (nightly backup)
 import reachdata  # noqa: E402
 import pagecheck  # noqa: E402  (the chat page self-test)
 import updater  # noqa: E402  (Reach Server's own updates)
+import depth  # noqa: E402  (quick or deep web search)
 
 LISTEN = ("0.0.0.0", int(os.environ.get("REACH_GATEWAY_PORT", "8080")))     # test copies use other ports
 UPSTREAM = ("127.0.0.1", int(os.environ.get("REACH_UPSTREAM_PORT", "8081")))
@@ -1572,6 +1573,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 elif f.get("do") == "install":
                     updater.STATE["approved"] = True
                 msg = "Update settings saved."
+            elif f.get("action") == "depth":
+                depth.set_default(user, f.get("depth"))
+                msg = "Saved."
             elif f.get("action") == "addons" and admin:
                 updater.addons_answered()
                 msg = "Saved."
@@ -1694,6 +1698,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                      '<label>Password again<input name="pw2" type="password" autocomplete="new-password" required></label>'
                      '<button>Add account</button></form>')
             body += f'<h2>Backups</h2><p>{html.escape(reach_backup.page_line())}</p>'
+        now = depth.default(user)
+        body += ('<h2 id="search">Web search</h2><p>Quick uses a few sources and answers in a minute or two. Deep checks many and takes several minutes. '
+                 'Words like "quick" or "thoroughly" in a question always win over this setting.</p>'
+                 '<form method="post"><input type="hidden" name="action" value="depth"><label>When a question needs the web <select name="depth">'
+                 + "".join(f'<option value="{k}"{" selected" if k == now else ""}>{t}</option>' for k, t in
+                           (("ask", "ask me: quick or deep"), ("quick", "always quick"), ("deep", "always deep")))
+                 + '</select></label> <button>Save</button></form>')
         body += fit_html()
         body += updater.page_html(html.escape, admin)
         return self.send_html(page("Account", body, user))
@@ -2016,6 +2027,15 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             return self.send_json({"error": "missing header"}, 403)
         if sub == "selftest":
             return self.send_json(pagecheck.PAGE_CHECK)
+        if sub == "depth":   # quick or deep: the buttons and the progress line
+            chat = (query.get("chat") or [""])[0]
+            if self.command == "POST":
+                try:
+                    obj = json.loads(self.body() or b"{}")
+                except ValueError:
+                    obj = {}
+                return self.send_json({"ok": depth.choose(user, chat, obj.get("depth"), bool(obj.get("remember")))})
+            return self.send_json(depth.status(user, chat))
         if sub == "me":
             return self.send_json({"user": user})
         if sub == "convert" and self.command == "POST":
@@ -2376,6 +2396,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         url = urllib.parse.urlsplit(self.path)
         body = self.body() if self.command in ("POST", "PUT", "PATCH", "DELETE") else None
         tool, params, chat = None, None, self.headers.get("X-Conversation-Id")
+        self._depth = self._asked = None
         service = user == SERVICE_USER
         if service and not url.path.startswith("/v1/"):
             return self.send_json({"error": "forbidden"}, 403)
@@ -2392,6 +2413,11 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 if problem:
                     log("refused", tool, "for", user, "(address on this PC or the home network)")
                     return self.send_json({"plain_text_response": problem})
+                if client == "chat" and not service:
+                    said, self._depth = depth.before(user, chat, tool, params, client_gone(self.connection))
+                    if said:
+                        self._depth = None
+                        return self.send_json({"plain_text_response": said})
                 if is_web_tool(tool):
                     TAINT[(user, chat)] = True
                 if tool and needs_ctx(tool):
@@ -2420,6 +2446,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 try:   # item F: the turn for the repeat check, the user's words for the notebook, and the answer checks
                     msgs = json.loads(body).get("messages") or []
                     turn_seen(user, chat, msgs)
+                    self._asked = depth.question(user, chat, msgs, _text_of)
                     save_user_message(user, chat, msgs)
                     self._check_ctx = (user, chat, msgs)
                 except (ValueError, OSError) as e:
@@ -2442,6 +2469,9 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         try:
             return self._proxy(user, url, body, headers, tool, params, chat, use)
         finally:
+            if self._depth:   # the request ended without an answer from the tool
+                depth.after(self._depth)
+            depth.answered(self._asked)
             if use:
                 use.__exit__()
 
@@ -2491,6 +2521,23 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                     import gzip
                     raw = gzip.decompress(raw)
                 return self.send_bytes(r.status, self.page_index(raw), ctype)
+            if self._depth:
+                raw = r.read()
+                note, self._depth = depth.after(self._depth), None
+                try:
+                    j = json.loads(raw) if note and not r.getheader("Content-Encoding") else None
+                    if j and isinstance(j.get("plain_text_response"), str):
+                        out = json.dumps({**j, "plain_text_response": j["plain_text_response"] + "\n\n" + note}).encode()
+                    else:
+                        out = raw
+                except (ValueError, AttributeError):
+                    out = raw
+                try:
+                    if logging and r.status == 200:
+                        log_tool(user, chat, tool, params, raw.decode("utf-8", "replace"))
+                except Exception:  # noqa: BLE001
+                    traceback.print_exc()
+                return self.send_bytes(r.status, out, ctype)
             ctx = getattr(self, "_check_ctx", None)
             if ctx and r.status == 200 and "json" in ctype and not (r.getheader("Content-Encoding") or ""):
                 raw = r.read()

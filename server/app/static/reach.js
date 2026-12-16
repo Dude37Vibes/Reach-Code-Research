@@ -23,7 +23,7 @@
   const origFetch = window.fetch.bind(window);
   let innerFetch = origFetch, inInner = false;
   const reachFetch = (input, init) => {
-    let isModel = false, isMemTool = false;
+    let isModel = false, isMemTool = false, isTool = false;
     try {
       // the page uses relative addresses such as ./v1/chat/completions: compare plain paths
       const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : (input && input.url) || '';
@@ -31,6 +31,7 @@
       const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
       if (method === 'POST' && /(^|\/)tools(\?|$)/.test(url)) {
         const b = init && init.body;
+        isTool = true;
         isMemTool = typeof b === 'string' && b.includes('"memory_');
       }
       if (method === 'POST' && /(^|\/)tools(\?|$)/.test(url) && chatId()) {
@@ -58,6 +59,10 @@
     if (inInner) return origFetch(input, init);   // the inner fetch called back into this one: go straight out
     inInner = true;
     try { p = innerFetch(input, init); } finally { inInner = false; }
+    if (isTool || isModel) {
+      depthCalls++; watchDepth();
+      p.then(() => {}, () => {}).then(() => { depthCalls--; });
+    }
     if (isModel) {
       modelCalls++; watchWaiting();
       p.then(() => {}, () => {}).then(() => { modelCalls--; setTimeout(() => { if (window.__reachCheckMemory) window.__reachCheckMemory(); }, 1500); });
@@ -70,6 +75,53 @@
       get: () => reachFetch,
       set: (f) => { if (typeof f === 'function' && f !== reachFetch) innerFetch = f; } });
   } catch (e) { window.fetch = reachFetch; }
+
+  // ---------- quick or deep: the buttons when a question first needs the web, then what the search is doing ----------
+  let depthCalls = 0, depthTimer = null, depthIdle = 0;
+  function watchDepth() { depthIdle = 0; if (!depthTimer) depthTimer = setTimeout(checkDepth, 400); }
+  async function checkDepth() {
+    const chat = chatId();
+    let s = {};
+    try {
+      const r = chat ? await origFetch('/reach/api/depth?chat=' + encodeURIComponent(chat), { credentials: 'same-origin' }) : null;
+      s = r && r.ok ? await r.json() : {};
+    } catch (e) {}
+    depthIdle = depthCalls > 0 || s.busy ? 0 : depthIdle + 1;
+    const on = depthIdle < 5;       // between two steps there is a short moment without a request
+    showDepth(on && chat === chatId() ? s : {}, chat);
+    depthTimer = on ? setTimeout(checkDepth, s.ask || s.depth ? 700 : 1200) : null;
+  }
+  function showDepth(s, chat) {
+    let el = document.getElementById('reach-depth');
+    const kind = s.ask ? 'ask' : s.depth ? 'show' : '';
+    if (!kind) { if (el) el.remove(); return; }
+    if (!el || el.dataset.kind !== kind || el.dataset.chat !== chat) {
+      if (el) el.remove();
+      el = document.createElement('div'); el.id = 'reach-depth'; el.dataset.kind = kind; el.dataset.chat = chat; el.setAttribute('role', 'status');
+      if (kind === 'ask') {
+        el.innerHTML = `<div>This needs a web search. How far should it go?</div>
+          <div class="row"><button data-d="quick"><b>Quick</b><small>a few sources, a minute or two</small></button>
+          <button data-d="deep"><b>Deep</b><small>many sources, several minutes</small></button></div>
+          <label><input type="checkbox"> Always do this (change it on the Account page)</label>`;
+        el.querySelectorAll('button').forEach((b) => { b.onclick = async () => {
+          el.querySelectorAll('button').forEach((x) => { x.disabled = true; });
+          try {
+            await origFetch('/reach/api/depth?chat=' + encodeURIComponent(chat), { method: 'POST', credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json', 'X-Reach': '1' }, body: JSON.stringify({ depth: b.dataset.d, remember: el.querySelector('input').checked }) });
+            el.remove();
+          } catch (e) { el.querySelectorAll('button').forEach((x) => { x.disabled = false; }); }
+        }; });
+      } else el.innerHTML = '<div class="now"></div><div class="why"></div>';
+      document.body.appendChild(el);
+    }
+    if (kind !== 'show') return;
+    const m = Math.floor(s.seconds / 60), time = m ? `${m} min ${s.seconds % 60} s` : `${s.seconds} s`;
+    const quick = s.depth === 'quick', n = (x, one) => `${x} ${one}${x === 1 ? '' : one === 'search' ? 'es' : 's'}`;
+    el.querySelector('.now').textContent = `${quick ? 'Quick' : 'Deep'} search: ${s.now || 'reading what it found'}`;
+    el.querySelector('.why').textContent = quick
+      ? `${s.searches} of at most ${s.max_searches} searches, ${s.pages} of ${s.max_pages} pages, ${time}`
+      : `${n(s.searches, 'search')}, ${n(s.pages, 'page')}, ${time}. Deep search checks many free public sources, and each one asks automated tools to go slowly. This can take several minutes; Reach is working, not stuck.`;
+  }
 
   // ---------- "waiting for the model" (it answers one request at a time) ----------
   let modelCalls = 0, waitTimer = null, waiting = false;

@@ -1,7 +1,7 @@
 # Cleanup for Reach's helpers. Used by reach-server.ps1 at start, at stop and between model-server restarts.
 #   -Containers   remove Docker containers labelled reach.sandbox=1 or reach.browser=1
 #   -KillOrphans  end tool-helper processes left without a running model server
-#                 (python running reach_mcp.py or browser_proxy.py, docker clients those started)
+#                 (python running reach_mcp.py, browser_proxy.py or mcp_ready.py, docker clients those started)
 #   -Report TEXT  append a line to <data>\reach-data\stop.log with what is still left
 #   -LdrHelpers   list (and with -KillOrphans, end) the research helpers inside the research container
 param([Parameter(Mandatory = $true)][string]$Data, [string]$LdrContainer = 'reach-local-deep-research-1',
@@ -42,7 +42,7 @@ function Get-HelperProcesses {
     $out = @()
     foreach ($p in $all) {
         $cl = [string]$p.CommandLine
-        $isHelper = ($p.Name -eq 'python.exe' -and $cl -match ([regex]::Escape($AppDir) + '\\(reach_mcp|browser_proxy)\.py')) -or
+        $isHelper = ($p.Name -eq 'python.exe' -and $cl -match ([regex]::Escape($AppDir) + '\\(reach_mcp|browser_proxy|mcp_ready)\.py')) -or
                     ($p.Name -eq 'docker.exe' -and ($cl -match 'mcr\.microsoft\.com/playwright/mcp' -or $cl -match "exec -i .*$Ldr /scripts/run-"))
         if (-not $isHelper) { continue }
         # walk up the parents: under a running llama-server = in use, not an orphan
