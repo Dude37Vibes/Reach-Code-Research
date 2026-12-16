@@ -373,7 +373,7 @@ namespace ReachCode
             var settings = Settings.Load(project);
             var d = Permissions.Decide(tool, args, chat.Mode, project, settings, chat.Allow);
             var command = tool == "run_command" ? Json.Str(args, "command", "") : null;
-            if (tool == "run_command" && d.V == Verdict.Allow && Permissions.IsRisky(command) && !Permissions.IsSafe(command))
+            if (tool == "run_command" && d.V == Verdict.Allow && Permissions.IsRisky(command))
                 d = new Decision(Verdict.Ask, "This command could delete, overwrite, send or change something important, so it always asks.");
             if (tool == "map_run" && chat.Mode == "acceptEdits" && d.V == Verdict.Ask && MapBuilder.OnlySteps(Json.Str(args, "code", "")))
                 d = new Decision(Verdict.Allow, null);   // only the add-on's building functions: shown live and undone with Ctrl+Z
@@ -510,9 +510,7 @@ namespace ReachCode
             }
             cp.Before(path);
             Text.WriteText(path, text, bom);
-            bool ok;
-            var check = Tools.CheckAfterEdit(path, project, out ok);
-            var r = ToolResult.Ok("Made " + edits.Count + " edit(s) in " + path + "." + (string.IsNullOrEmpty(check) ? "" : "\n" + check));
+            var r = ToolResult.Ok("Made " + edits.Count + " edit(s) in " + path + ".");
             r.Display = Json.D("kind", "diff", "path", path, "old", Text.Cap(original, 150000), "new", Text.Cap(text, 150000));
             return r;
         }

@@ -3,9 +3,9 @@
 Every 6 hours the gateway reads the latest release of Reach's GitHub repository (only that repository, over HTTPS; every
 redirect is checked against the same short host list). If it is newer than the running version, the server installer
 from that release is downloaded and checked against the size and SHA-256 in the release's manifest.json. Then:
-  mode auto (default): it is run with /update the next time nobody is using Reach (no request for 10 minutes, no
+  mode auto (default): it is run with /update the next time nobody is using Reach (no chat, upload or form for 10 minutes, no
                        research job or scheduled task running). A version that was rolled back isn't tried again by itself;
-  mode ask:            the account page shows it, and an admin clicks "Install now";
+  mode ask:            the account page shows it, and an admin clicks "Install now": it then only waits for running work;
   mode off:            nothing is checked.
 The installer swaps in the new version, restarts Reach, and goes back to the previous version if the new one doesn't
 start. Its result (update-result.json) is shown on the account page with the installed version.
@@ -18,6 +18,7 @@ on the PC they work on; the server doesn't install any.
 import hashlib
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -29,8 +30,11 @@ import paths
 REPO = "Dude37Vibes/Reach-Code-Research"
 HOSTS = {"api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
 CHECK_EVERY = 6 * 3600
+RETRY_EVERY = 1800        # after a failed check
 IDLE_SECONDS = 600
-STATE = {"checked": 0, "offered": None, "file": None, "error": None, "state": "", "approved": False, "addons": []}
+APPROVED_IDLE = 30        # an admin clicked Install: only long enough to not cut a chat between two of its steps
+INSTALL_LIMIT = 900       # an installer that works stops this process long before this
+STATE = {"checked": 0, "offered": None, "file": None, "error": None, "state": "", "approved": False, "addons": [], "started": 0, "tried": None}
 LOCK = threading.Lock()
 
 
@@ -53,13 +57,13 @@ def ini_path():
 def mode():
     sec = ""
     try:
-        with open(ini_path(), encoding="utf-8-sig") as f:
+        with open(ini_path(), encoding="utf-8-sig", errors="replace") as f:
             for line in f:
                 s = line.strip()
                 if s.startswith("["):
                     sec = s.strip("[]").strip().lower()
                 elif sec == "updates" and "=" in s and s.split("=", 1)[0].strip().lower() == "mode":
-                    v = s.split("=", 1)[1].strip().lower()
+                    v = re.split("[;#]", s.split("=", 1)[1])[0].strip().lower()
                     return v if v in ("auto", "ask", "off") else "auto"
     except OSError:
         pass
@@ -67,12 +71,13 @@ def mode():
 
 
 def set_mode(value):
-    """Writes [updates] mode in server.ini, keeping every other line as it is."""
+    """Writes [updates] mode in server.ini, keeping every other line as it is (also bytes that aren't UTF-8).
+    Raises OSError when the file is there but can't be read or written: it is never replaced by an empty one."""
     value = value if value in ("auto", "ask", "off") else "auto"
     try:
-        with open(ini_path(), encoding="utf-8-sig") as f:
-            lines = f.read().splitlines()
-    except OSError:
+        with open(ini_path(), encoding="utf-8-sig", errors="surrogateescape") as f:
+            lines = f.read().removesuffix("\n").split("\n")
+    except FileNotFoundError:
         lines = []
     out, sec, done = [], "", False
     for line in lines:
@@ -92,8 +97,13 @@ def set_mode(value):
             out += ["", "[updates]"]
         out.append(f"mode = {value}")
     os.makedirs(os.path.dirname(ini_path()), exist_ok=True)
-    with open(ini_path(), "w", encoding="utf-8") as f:
-        f.write("\n".join(out) + "\n")
+    _replace(ini_path(), "\n".join(out) + "\n")
+
+
+def _replace(path, text):
+    with open(path + ".new", "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write(text)
+    os.replace(path + ".new", path)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -127,6 +137,11 @@ def _version_tuple(v):
         return tuple(int(x) for x in v.split("."))
     except (ValueError, AttributeError):
         return (0,)
+
+
+def numbered():
+    """False for a development copy: it has no version to compare with, so it never updates."""
+    return _version_tuple(installed_version()) != (0,)
 
 
 def latest():
@@ -175,8 +190,7 @@ def addons():
 
 def addons_answered():
     v = installed_version()
-    with open(_seen_path(), "w", encoding="utf-8") as f:
-        json.dump({**_seen(), **{a["id"]: v for a in addons()}}, f)
+    _replace(_seen_path(), json.dumps({**_seen(), **{a["id"]: v for a in addons()}}))
 
 
 def _download(asset):
@@ -186,12 +200,14 @@ def _download(asset):
     if os.path.isfile(dest) and os.path.getsize(dest) == asset["size"] and _sha(dest) == asset["sha256"]:
         return dest
     part = dest + ".part"
+    left = asset["size"] + 1   # one byte more than expected is enough to see that it is the wrong file
     with _get(asset["url"]) as r, open(part, "wb") as out:
-        while True:
-            b = r.read(1 << 20)
+        while left > 0:
+            b = r.read(min(1 << 20, left))
             if not b:
                 break
             out.write(b)
+            left -= len(b)
     if os.path.getsize(part) != asset["size"] or _sha(part) != asset["sha256"]:
         os.remove(part)
         raise RuntimeError("the download didn't match the release's checksum")
@@ -216,12 +232,16 @@ def _sha(path):
 def check(log):
     """One check; downloads a newer server installer when the mode allows."""
     with LOCK:
+        if STATE["state"] == "installing" or not numbered():
+            return
         STATE["checked"] = time.time()
         try:
             v, asset = latest()
             if _version_tuple(v) <= _version_tuple(installed_version()):
                 STATE.update(offered=None, file=None, state="", error=None)
                 return
+            if v != STATE["offered"]:
+                STATE["approved"] = False   # the click was for another version
             STATE.update(offered=v, state="downloading", error=None)
             STATE["file"] = _download(asset)
             STATE["state"] = "ready"
@@ -237,7 +257,7 @@ def install(log):
     if not f or not os.path.isfile(f):
         return False
     log(f"update: installing Reach Server {STATE['offered']}")
-    STATE["state"] = "installing"
+    STATE.update(state="installing", started=time.time(), tried=STATE["offered"], approved=False)
     flags = 0x00000008 | 0x00000200   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: it outlives the gateway
     subprocess.Popen([f, "/update"], creationflags=flags, close_fds=True)
     return True
@@ -268,14 +288,21 @@ def page_html(esc, admin):
                                                                    if r.get("ok") else f"not installed: {esc(r.get('error', ''))}"))
     out.append("</p>")
     st = STATE["state"]
-    if m == "off":
+    if st == "installing":
+        out.append(f"<p>Installing Reach Server {esc(STATE['offered'])}. Reach restarts in a moment.</p>")
+    elif not numbered():
+        out.append("<p>This copy has no version number, so it doesn't update itself.</p>")
+    elif m == "off":
         out.append("<p>Updates are off.</p>")
+    elif st == "downloading":
+        out.append(f"<p>Downloading Reach Server {esc(STATE['offered'])}.</p>")
     elif st == "ready":
         out.append(f"<p>Reach Server {esc(STATE['offered'])} is downloaded and checked. "
-                   + ("It didn't start on this PC last time, so it isn't installed again by itself." if failed_before(STATE["offered"])
+                   + ("It installs as soon as no work is running." if STATE["approved"] else
+                      "It didn't start on this PC last time, so it isn't installed again by itself." if failed_before(STATE["offered"])
                       else "It installs the next time nobody is using Reach." if m == "auto" else "") + "</p>")
     elif st == "failed":
-        out.append(f"<p>The last update check failed: {esc(STATE['error'] or '')}</p>")
+        out.append(f"<p>The last update failed: {esc(STATE['error'] or '')}</p>")
     elif STATE["checked"]:
         out.append(f"<p>Up to date (checked {time.strftime('%Y-%m-%d %H:%M', time.localtime(STATE['checked']))}).</p>")
     if admin:
@@ -296,15 +323,37 @@ def page_html(esc, admin):
     return "".join(out)
 
 
+def step(idle, log):
+    """One pass of the loop."""
+    if STATE["state"] == "installing":
+        if time.time() - STATE["started"] >= INSTALL_LIMIT:
+            STATE.update(state="failed", checked=time.time(), error="the installer didn't finish. Click Install now to try again after the next check, "
+                                                                    "or run the installer from the latest release yourself.")
+            log("update: the installer didn't stop Reach within 15 minutes")
+        return
+    m = mode()
+    if m == "off" or not numbered():
+        return
+    if time.time() - STATE["checked"] >= (RETRY_EVERY if STATE["state"] == "failed" else CHECK_EVERY):
+        check(log)
+    if STATE["state"] != "ready":
+        return
+    # a version whose installer already failed here is not started again by itself
+    by_itself = m == "auto" and not failed_before(STATE["offered"]) and STATE["tried"] != STATE["offered"]
+    if (STATE["approved"] and idle(APPROVED_IDLE)) or (by_itself and idle(IDLE_SECONDS)):
+        try:
+            install(log)
+        except OSError as e:
+            STATE.update(state="failed", checked=time.time(), error=f"the installer didn't start: {e}"[:300])
+            log("update: the installer didn't start:", str(e)[:300])
+
+
 def loop(idle, log):
     """Background thread: checks every 6 hours (first after 2 minutes); installs in auto mode when idle() is true."""
     time.sleep(120)
     while True:
-        m = mode()
-        if m != "off":
-            if time.time() - STATE["checked"] >= CHECK_EVERY:
-                check(log)
-            if STATE["state"] == "ready" and (STATE["approved"] or (m == "auto" and not failed_before(STATE["offered"]))) and idle(IDLE_SECONDS):
-                if install(log):
-                    return
+        try:
+            step(idle, log)
+        except Exception as e:   # noqa: BLE001 - one bad pass must not end the updates
+            log("update loop:", str(e)[:300])
         time.sleep(60)

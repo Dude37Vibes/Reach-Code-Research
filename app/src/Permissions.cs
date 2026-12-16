@@ -31,10 +31,10 @@ namespace ReachCode
 
         // Read-only commands that never need approval.
         static readonly Regex SafeCommand = new Regex(
-            @"^\s*(git\s+(status|log|diff|show|branch|remote\s+-v|rev-parse|ls-files|blame)\b[^;&|>]*|" +
+            @"^\s*(git\s+(status|log|diff|show|rev-parse|ls-files|blame)\b.*|git\s+remote(\s+-v)?|git\s+branch(\s+(-a|-r|-v|-vv|--all|--remotes|--list|--show-current))*|" +
             @"(Get-ChildItem|gci|ls|dir|Get-Content|gc|cat|type|Get-Item|Test-Path|Resolve-Path|Get-Location|pwd|" +
             @"Select-String|Measure-Object|Get-Command|where\.exe|Get-Date|whoami|hostname|" +
-            @"node\s+(-v|--version)|python\s+(-V|--version)|npm\s+(-v|--version|ls|list)|dotnet\s+--(info|version)|git\s+--version)\b[^;&|>`$]*)\s*$",
+            @"node\s+(-v|--version)|python\s+(-V|--version)|npm\s+(-v|--version|ls|list)|dotnet\s+--(info|version)|git\s+--version)\b.*)\s*$",
             RegexOptions.IgnoreCase);
 
         // What auto mode stops and asks about.
@@ -55,11 +55,19 @@ namespace ReachCode
 
         /// <summary>2.0: commands that could delete, overwrite, send or change something important always ask.</summary>
         public static bool IsRisky(string command) { foreach (var rx in Risky) if (rx.IsMatch(command ?? "")) return true; return false; }
-        public static bool IsSafe(string command) { return SafeCommand.IsMatch(command ?? ""); }
+        // Anything that can hold a second command, or send output to a file.
+        static readonly Regex Compound = new Regex(@"[\r\n;&|<>$(){}@`]");
+        // Options that make a reading git command write a file or start a program.
+        static readonly Regex GitActs = new Regex(@"\s[""']*(--ou|--ext-d|--textc|-c\b)", RegexOptions.IgnoreCase);
+        public static bool IsSafe(string command)
+        {
+            command = (command ?? "").Trim();
+            return !Compound.IsMatch(command) && SafeCommand.IsMatch(command) && !(command.StartsWith("git", StringComparison.OrdinalIgnoreCase) && GitActs.IsMatch(command));
+        }
         static readonly Regex WriteLike = new Regex(@"[>]|\b(Set-Content|Add-Content|Out-File|New-Item|ni|Copy-Item|cp|copy|Move-Item|mv|move|Rename-Item|ren|mkdir|md|" +
             @"git\s+(add|commit|merge|pull|stash|tag|cherry-pick|revert|switch|checkout|init|clone|apply|am)|npm\s+(i|install|ci|uninstall|update|run)|pip\s+install|dotnet\s+(add|new|build|publish|run)|Invoke-WebRequest|iwr|curl|wget|Start-Process)\b", RegexOptions.IgnoreCase);
         /// <summary>"Always allow" is offered only for commands that read and don't change anything.</summary>
-        public static bool ReadOnlyCommand(string command) { return !IsRisky(command) && !WriteLike.IsMatch(command ?? "") && !Regex.IsMatch(command ?? "", @"[;&|`$]"); }
+        public static bool ReadOnlyCommand(string command) { return !IsRisky(command) && !WriteLike.IsMatch(command ?? "") && !Compound.IsMatch((command ?? "").Trim()) && !GitActs.IsMatch(command ?? ""); }
 
         public static string Specifier(string tool, Dictionary<string, object> args, string project)
         {
@@ -152,17 +160,17 @@ namespace ReachCode
                 case "plan":
                     if (EditTools.Contains(tool))
                         return new Decision(Verdict.Deny, "Plan mode is on: don't change files yet. Finish researching, then present your plan with exit_plan_mode.");
-                    if (tool == "run_command" && SafeCommand.IsMatch(spec)) return new Decision(Verdict.Allow, null);
+                    if (tool == "run_command" && IsSafe(spec)) return new Decision(Verdict.Allow, null);
                     if (tool == "computer_screenshot") return new Decision(Verdict.Allow, null);
                     return new Decision(Verdict.Ask, null);
                 case "acceptEdits":
                     if (EditTools.Contains(tool))
                         return InsideAllowed(spec, project, settings.AdditionalDirectories) ? new Decision(Verdict.Allow, null)
                             : new Decision(Verdict.Ask, "This file is outside the project folder.");
-                    if (tool == "run_command" && SafeCommand.IsMatch(spec)) return new Decision(Verdict.Allow, null);
+                    if (tool == "run_command" && IsSafe(spec)) return new Decision(Verdict.Allow, null);
                     return new Decision(Verdict.Ask, null);
                 default: // ask
-                    if (tool == "run_command" && SafeCommand.IsMatch(spec)) return new Decision(Verdict.Allow, null);
+                    if (tool == "run_command" && IsSafe(spec)) return new Decision(Verdict.Allow, null);
                     return new Decision(Verdict.Ask, null);
             }
         }

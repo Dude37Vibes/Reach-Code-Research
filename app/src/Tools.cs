@@ -235,25 +235,6 @@ namespace ReachCode
                     psi.EnvironmentVariables.Remove(k);
         }
 
-        /// <summary>After an edit, runs the project's own check for that file (B9.2). Returns null when there is no check,
-        /// otherwise the result text; ok tells whether it passed.</summary>
-        public static string CheckAfterEdit(string path, string project, out bool ok)
-        {
-            ok = true;
-            string cmd = null;
-            var custom = Regex.Match(ProjectInstructions(project) ?? "", @"(?im)^\s*check:\s*(.+)$");
-            var ext = Path.GetExtension(path).ToLowerInvariant();
-            if (custom.Success) cmd = custom.Groups[1].Value.Trim();
-            else if (ext == ".py") cmd = "python -m py_compile '" + path.Replace("'", "''") + "'";
-            else if (ext == ".js" || ext == ".mjs" || ext == ".cjs") cmd = "if (Get-Command node -ErrorAction SilentlyContinue) { node --check '" + path.Replace("'", "''") + "' }";
-            else if (ext == ".ps1" || ext == ".psm1") cmd = "$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('" + path.Replace("'", "''") + "',[ref]$null,[ref]$e); if ($e) { $e | ForEach-Object { 'line ' + $_.Extent.StartLineNumber + ': ' + $_.Message }; exit 1 }";
-            else if (ext == ".json") cmd = "Get-Content -Raw -LiteralPath '" + path.Replace("'", "''") + "' | ConvertFrom-Json | Out-Null";
-            if (cmd == null) return null;
-            var r = RunCommand(new Dictionary<string, object> { { "command", cmd }, { "timeout_seconds", 120 } }, project, () => false, null);
-            ok = !r.IsError;
-            return ok ? "passed" : "FAILED:\n" + HeadTail(r.Text, 20, 40);
-        }
-
         /// <summary>A short map of the project for the start of a session: folders two levels deep and the top-level
         /// functions and classes per code file (B9.6).</summary>
         public static string ProjectMap(string project)

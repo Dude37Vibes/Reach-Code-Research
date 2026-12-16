@@ -7,11 +7,12 @@
   const MODEL_SHOWN = 'Reach Research/Code';
   const HDR = { 'X-Reach': '1', 'Content-Type': 'application/json' };
   const CONFIG_KEYS = { config: 'LlamaUi.config', overrides: 'LlamaUi.userOverrides' };
-  let user = null, db = null, state = null, busy = false, lastActivePush = 0;
+  let user = null, db = null, state = null, busy = false, lastActivePush = 0, epoch = null, stopped = false;
 
   const api = async (path, opts = {}) => {
     const r = await fetch('/reach/api/' + path, { credentials: 'same-origin', ...opts, headers: { ...HDR, ...(opts.headers || {}) } });
     if (r.status === 401) { location.href = '/reach/login'; throw new Error('signed out'); }
+    if (r.status === 409) return { conflict: true, ...(await r.json()) };
     if (!r.ok) throw new Error(path + ' ' + r.status);
     return r.json();
   };
@@ -295,14 +296,47 @@
   }
   const T = (n) => db.table(n);
 
-  async function convSig(c, active) {
-    let s = String(c.lastModified || 0) + '|' + (c.name || '') + '|' + (c.currNode || '');
-    if (active) {
-      const msgs = await T('messages').where('convId').equals(c.id).toArray();
-      let len = 0; for (const m of msgs) len += (m.content || '').length + (m.reasoningContent || '').length + (m.toolCalls ? JSON.stringify(m.toolCalls).length : 0);
-      s += '|' + msgs.length + '|' + len;
-    }
-    return s;
+  // What this device last had in common with the account, per chat: lm (the account's version), base (the chat itself)
+  // and full (its messages). Reading messages is slow, so full is compared only for chats opened on this page.
+  const opened = new Set();
+  const baseSig = (c) => String(c.lastModified || 0) + '|' + (c.name || '') + '|' + (c.currNode || '');
+  const fullSig = (msgs) => {
+    let len = 0; for (const m of msgs) len += (m.content || '').length + (m.reasoningContent || '').length + (m.toolCalls ? JSON.stringify(m.toolCalls).length : 0);
+    return msgs.length + '|' + len;
+  };
+  const msgsOf = (id) => T('messages').where('convId').equals(id).toArray();
+  const inStep = (lm, c, msgs) => ({ lm, base: baseSig(c), full: fullSig(msgs) });
+  // Another tab signed out, or someone signed in again: this tab's picture of the chats is old and must not be used.
+  const EPOCH = 'reach.sync.epoch';
+  const live = () => !!epoch && localStorage.getItem('reach.user') === user && localStorage.getItem(EPOCH) === epoch;
+  const newId = () => {
+    const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+    const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+    return [h.slice(0, 8), h.slice(8, 12), h.slice(12, 16), h.slice(16, 20), h.slice(20)].join('-');
+  };
+
+  // Puts the account's version of a chat on this device. Messages that only this device has are kept as a second chat.
+  async function adopt(id, lm) {
+    const data = await api('sync/conv?id=' + encodeURIComponent(id));
+    if (!data || !data.conversation) return false;
+    const theirs = new Map((data.messages || []).map((m) => [m.id, m]));
+    const part = (a, b) => String(b || '').startsWith(String(a || ''));
+    await db.transaction('rw', T('conversations'), T('messages'), async () => {
+      const local = await T('conversations').get(id), mine = local ? await msgsOf(id) : [];
+      const known = state.convs[id];
+      const dirty = !known || known.base !== baseSig(local || {}) || known.full !== fullSig(mine);
+      const extra = dirty && mine.some((m) => { const t = theirs.get(m.id); return !t || !part(m.content, t.content) || !part(m.reasoningContent, t.reasoningContent); });
+      if (extra) {
+        const ids = new Map(mine.map((m) => [m.id, newId()])), cid = newId(), to = (x) => (x == null ? x : ids.get(x) || null);
+        await T('conversations').put({ ...local, id: cid, name: (local.name || 'Chat') + ' (from this device)', currNode: to(local.currNode), lastModified: Date.now() });
+        await T('messages').bulkPut(mine.map((m) => ({ ...m, id: ids.get(m.id), convId: cid, parent: to(m.parent), children: (m.children || []).map(to).filter(Boolean) })));
+      }
+      await T('messages').where('convId').equals(id).delete();
+      await T('conversations').put(data.conversation);
+      if (theirs.size) await T('messages').bulkPut(data.messages);
+    });
+    state.convs[id] = inStep(Math.max(lm || 0, data.stamp || 0), data.conversation, data.messages || []);
+    return true;
   }
 
   async function wipeLocal() {
@@ -326,17 +360,9 @@
     }
     for (const [id, lm] of Object.entries(man.convs)) {
       const known = state.convs[id];
-      if (known && known.lm >= lm) continue;
-      const local = await T('conversations').get(id);
-      if (local && known && (local.lastModified || 0) > lm && (await convSig(local, false)) !== known.sigBase) continue; // local is newer: push wins
-      const data = await api('sync/conv?id=' + encodeURIComponent(id));
-      if (!data || !data.conversation) continue;
-      await db.transaction('rw', T('conversations'), T('messages'), async () => {
-        await T('messages').where('convId').equals(id).delete();
-        await T('conversations').put(data.conversation);
-        if (data.messages && data.messages.length) await T('messages').bulkPut(data.messages);
-      });
-      state.convs[id] = { lm, sigBase: await convSig(data.conversation, false), sig: await convSig(data.conversation, id === chatId()) };
+      // known but gone from this device: it was deleted here, and push tells the account (start() forgets `known` after a sign-in)
+      if (known && (known.lm >= lm || !(await T('conversations').get(id)))) continue;
+      if (!(await adopt(id, lm))) continue;
       changed = true;
     }
     for (const kind of ['groups', 'config', 'overrides']) {
@@ -363,30 +389,43 @@
     saveState();
     if (changed) {
       if (initial && !sessionStorage.getItem('reach.reloaded')) { sessionStorage.setItem('reach.reloaded', '1'); location.reload(); return; }
-      if (!initial) notice('Chats were updated on another device.');
+      notice(initial ? 'Your chats were loaded from your account.' : 'Chats were updated on another device.');
     }
   }
 
   // ---------- push: this device -> account ----------
+  // Returns true when everything on this device is in the account (false: a chat changed on both sides and needs another pass).
   async function push(force) {
     const active = chatId();
+    if (active) opened.add(active);
+    let all = true;
     const convs = await T('conversations').toArray();
     const ids = new Set(convs.map((c) => c.id));
     for (const c of convs) {
       const isActive = c.id === active;
-      const sig = await convSig(c, isActive);
       const known = state.convs[c.id];
-      if (known && known.sig === sig) continue;
-      if (isActive && !force && known && Date.now() - lastActivePush < 15000) continue;
-      const messages = await T('messages').where('convId').equals(c.id).toArray();
-      const stamp = Math.max(c.lastModified || 0, (known && known.lm) || 0) + (known && (c.lastModified || 0) <= known.lm ? 1 : 0);
-      await api('sync/conv', { method: 'PUT', body: JSON.stringify({ conversation: c, messages, stamp }) });
-      state.convs[c.id] = { lm: stamp, sigBase: await convSig(c, false), sig };
+      let messages = null;
+      if (known && known.base === baseSig(c)) {
+        if (!force && !opened.has(c.id)) continue;
+        messages = await msgsOf(c.id);
+        if (known.full === fullSig(messages)) continue;
+      }
+      if (isActive && !force && known && Date.now() - lastActivePush < 15000) { all = false; continue; }
+      messages = messages || await msgsOf(c.id);
+      const base = (known && known.lm) || 0;
+      const stamp = Math.max(c.lastModified || 0, base + 1);
+      const r = await api('sync/conv', { method: 'PUT', body: JSON.stringify({ conversation: c, messages, stamp, base }) });
+      if (r.conflict) {
+        if (await adopt(c.id, r.lm)) notice('A chat was changed on another device too. If both had new messages, yours are in a second chat.');
+        all = false;
+      } else state.convs[c.id] = inStep(stamp, c, messages);
       if (isActive) lastActivePush = Date.now();
       saveState();
     }
     for (const id of Object.keys(state.convs)) {
-      if (!ids.has(id)) { await api('sync/conv?id=' + encodeURIComponent(id), { method: 'DELETE' }); delete state.convs[id]; saveState(); }
+      if (ids.has(id) || await T('conversations').get(id)) continue;
+      if (!live()) return false;
+      await api('sync/conv?id=' + encodeURIComponent(id), { method: 'DELETE' }); delete state.convs[id]; saveState();
     }
     const groups = await T('groups').toArray();
     const gh = hash(JSON.stringify(groups));
@@ -405,18 +444,42 @@
       }
     }
     status('Saved to your account ' + new Date().toLocaleTimeString());
+    return all;
   }
 
   async function guarded(fn, ...a) {
-    if (busy) return; busy = true;
+    if (busy || stopped) return;
+    if (!live()) { stopped = true; notice('You signed out or in again in another tab.'); return; }
+    busy = true;
     try { await fn(...a); } catch (e) { if (e.message !== 'signed out') { console.warn('[reach sync]', e); status('Sync problem: ' + e.message); } }
     finally { busy = false; }
   }
 
   async function signOut() {
-    try { if (db) { busy = false; await push(true); await wipeLocal(); } } catch (e) { console.warn(e); }
-    for (const k of Object.values(CONFIG_KEYS)) localStorage.removeItem(k);
-    localStorage.removeItem('reach.user');
+    if (stopped && live()) return;   // already signing out
+    if (db && live()) {
+      stopped = true;
+      for (let i = 0; busy && i < 300; i++) await new Promise((r) => setTimeout(r, 100));
+      try {
+        if (busy) throw new Error('the last save is still running');
+        let saved = false;
+        for (let i = 0; i < 4 && !saved; i++) saved = await push(true);
+        if (!saved) throw new Error('a chat is still changing');
+        localStorage.removeItem(EPOCH);   // other tabs stop before the chats go
+        await wipeLocal();
+      } catch (e) {
+        console.warn('[reach]', e);
+        localStorage.setItem(EPOCH, epoch);
+        stopped = false;
+        if (e.message !== 'signed out') alert('Your chats could not be saved to your account, so you are still signed in. Try again in a moment.\n\n' + e.message);
+        return;
+      }
+      localStorage.removeItem(stateKey());
+      for (const k of Object.values(CONFIG_KEYS)) localStorage.removeItem(k);
+      localStorage.removeItem('reach.user');
+      sessionStorage.removeItem('reach.reloaded');
+    }
+    // without the chat database nothing is wiped, and reach.user stays so that another account can't take these chats over
     location.href = '/reach/logout';
   }
 
@@ -434,6 +497,14 @@
       for (const k of Object.values(CONFIG_KEYS)) localStorage.removeItem(k);
       state = { convs: {}, revs: {}, hashes: {} };
     }
+    epoch = localStorage.getItem(EPOCH);
+    if (prev !== user || !epoch || !(await T('conversations').count())) {
+      // Signed in afresh, or the browser lost its chats: what was known before says nothing about deleted chats.
+      if (prev !== user || !(await T('conversations').count())) state = { convs: {}, revs: {}, hashes: {} };
+      epoch = newId(); localStorage.setItem(EPOCH, epoch);
+    }
+    // a state saved by an earlier version has no message marks: compare with the account once more
+    for (const k of Object.values(state.convs)) if (k.base === undefined) { k.base = k.sigBase; k.full = (k.sig || '').startsWith(k.sigBase + '|') ? k.sig.slice(k.sigBase.length + 1) : ''; }
     // first sign-in on this browser keeps its existing chats and saves them to the account
     localStorage.setItem('reach.user', user);
     saveState();

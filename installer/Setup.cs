@@ -35,6 +35,41 @@ namespace ReachSetup
         public string FileName { get { return Uri.UnescapeDataString(new Uri(Url).Segments.Last()); } }
     }
 
+    /// <summary>What Reach puts in its program folder. Uninstalling removes only this, never other files in a folder the user chose.</summary>
+    static class ProgramFiles
+    {
+        static readonly string[] Folders = { "versions", "llama", "python" };
+        static readonly string[] Files = { "reach.ps1", "current.txt", "reach-server.json", "Reach Server Setup.exe" };
+
+        static string Full(string p) { return Path.GetFullPath(p).TrimEnd('\\') + "\\"; }
+
+        /// <summary>The folder holds something that isn't Reach's.</summary>
+        public static bool Foreign(string home)
+        {
+            return Directory.Exists(home) && !File.Exists(Path.Combine(home, "reach-server.json")) && Directory.GetFileSystemEntries(home).Any(e =>
+                !(Directory.Exists(e) ? Folders : Files).Contains(Path.GetFileName(e), StringComparer.OrdinalIgnoreCase));
+        }
+
+        /// <summary>Why these two folders can't be used for a new install, or null.</summary>
+        public static string Problem(string home, string data)
+        {
+            string h = Full(home), d = Full(data);
+            if (h.StartsWith(d, StringComparison.OrdinalIgnoreCase) || d.StartsWith(h, StringComparison.OrdinalIgnoreCase))
+                return "The program folder and the data folder must be separate: neither may be inside the other.";
+            return Foreign(home) ? "The program folder " + home + " already holds other files. Please choose an empty or new folder." : null;
+        }
+
+        /// <summary>Returns what went wrong, or null.</summary>
+        public static string Remove(string home)
+        {
+            string error = null;
+            foreach (var n in Folders) try { var p = Path.Combine(home, n); if (Directory.Exists(p)) Directory.Delete(p, true); } catch (Exception e) { error = e.Message; }
+            foreach (var n in Files) try { File.Delete(Path.Combine(home, n)); } catch (Exception e) { error = e.Message; }
+            try { if (Directory.Exists(home) && !Directory.EnumerateFileSystemEntries(home).Any()) Directory.Delete(home); } catch (Exception e) { error = e.Message; }
+            return error;
+        }
+    }
+
     public class Options
     {
         public string Home, Data, User, Password;
@@ -541,6 +576,12 @@ namespace ReachSetup
         {
             O.Home = tHome.Text.Trim(); O.Data = tData.Text.Trim();
             if (!Path.IsPathRooted(O.Home) || !Path.IsPathRooted(O.Data)) { MessageBox.Show(this, "Please choose full folder paths.", Text); return false; }
+            if (!repair)
+            {
+                if (ProgramFiles.Foreign(O.Home)) tHome.Text = O.Home = Path.Combine(O.Home, Prog.Product);   // a folder with other files in it: use one of our own inside
+                var wrong = ProgramFiles.Problem(O.Home, O.Data);
+                if (wrong != null) { MessageBox.Show(this, wrong, Text); return false; }
+            }
             if (tUser != null)
             {
                 if (!System.Text.RegularExpressions.Regex.IsMatch(tUser.Text.Trim(), "^[A-Za-z0-9._-]{2,32}$")) { MessageBox.Show(this, "Use 2-32 letters, numbers, dots, dashes or underscores for the user name.", Text); return false; }
@@ -838,7 +879,7 @@ namespace ReachSetup
             using (var f = new Form { Text = "Uninstall Reach Server", Width = 620, Height = 300, StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog, Font = new Font("Segoe UI", 9.5f) })
             {
                 var p = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, Padding = new Padding(20) };
-                p.Controls.Add(new Label { Text = "This stops Reach and removes its program files (" + home + "), shortcuts and firewall rule.", AutoSize = true, MaximumSize = new Size(560, 0) });
+                p.Controls.Add(new Label { Text = "This stops Reach and removes its program files (in " + home + "), shortcuts and firewall rule.", AutoSize = true, MaximumSize = new Size(560, 0) });
                 var cModels = new CheckBox { Text = "Also delete the downloaded model files (" + (data != null ? Path.Combine(data, "models") : "?") + ")", AutoSize = true, MaximumSize = new Size(560, 0) };
                 var cData = new CheckBox { Text = "Also delete my chats, notebooks, memory and settings (" + data + ")", AutoSize = true, MaximumSize = new Size(560, 0) };
                 p.Controls.Add(cModels); p.Controls.Add(cData);
@@ -852,7 +893,8 @@ namespace ReachSetup
                 var menu = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), Prog.Product);
                 try { if (Directory.Exists(menu)) Directory.Delete(menu, true); } catch { }
                 try { File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Reach Server.lnk")); } catch { }
-                try { Directory.Delete(home, true); } catch (Exception e) { MessageBox.Show("Some program files couldn't be removed: " + e.Message, Prog.Product); }
+                var left = ProgramFiles.Remove(home);
+                if (left != null) MessageBox.Show("Some program files couldn't be removed: " + left, Prog.Product);
                 if (data != null && cModels.Checked) try { Directory.Delete(Path.Combine(data, "models"), true); } catch { }
                 if (data != null && cData.Checked)
                     foreach (var sub in new[] { "reach-data", "notebook", "settings", "backups", "research-scripts", "searxng", "downloads" })

@@ -288,7 +288,8 @@ def reach_tool_keys():
     return keys or _ALLOWED["keys"]
 
 CODE_SYSTEM = os.path.join(paths.TEMPLATES, "code-system-message.txt")
-ACTIVITY = [time.time()]   # the last signed-in request (the updater installs only after a quiet spell)
+ACTIVITY = [time.time()]   # the last real use by a signed-in user (the updater installs only after a quiet spell)
+WORKING = set()            # real-use requests being answered now, tool calls included
 
 
 def model_ok():
@@ -584,7 +585,7 @@ SCHED_RUNNING = {}
 
 
 def new_chat(user, title, prompt, answer, reasoning=""):
-    """Save a chat (system, user, assistant) in the account so it shows up in the chat list."""
+    """Save a chat (system, user, assistant) in the account so it shows up in the chat list. Returns its id and the answer's id."""
     cid = str(uuid.uuid4())
     ms = int(time.time() * 1000)
     ids = [str(uuid.uuid4()) for _ in range(3)]
@@ -599,18 +600,24 @@ def new_chat(user, title, prompt, answer, reasoning=""):
     ]
     data = {"conversation": {"id": cid, "name": title[:120], "currNode": ans, "lastModified": ms}, "messages": msgs, "stamp": ms}
     store.q("insert or replace into convs values(?,?,?,?,?)", (user, cid, float(ms), title[:120], json.dumps(data, ensure_ascii=False)))
-    return cid
+    return cid, ans
 
 
-def set_chat_answer(user, cid, answer):
-    row = store.q("select data from convs where user=? and id=?", (user, cid), one=True)
+def set_chat_answer(user, cid, ans, answer):
+    """Fills in the task's own answer, also when the user has written more in that chat since."""
+    with store.lock:
+        _set_chat_answer(user, cid, ans, answer)
+
+
+def _set_chat_answer(user, cid, ans, answer):
+    row = store.q("select data, last_modified from convs where user=? and id=?", (user, cid), one=True)
     if not row:
         return
     data = json.loads(row[0])
     for m in data["messages"]:
-        if m["id"] == data["conversation"]["currNode"]:
+        if m["id"] == ans:
             m["content"] = answer
-    ms = int(time.time() * 1000)
+    ms = max(int(time.time() * 1000), int(row[1]) + 1)   # always newer than what the browsers have
     data["conversation"]["lastModified"] = data["stamp"] = ms
     store.q("update convs set data=?, last_modified=? where user=? and id=?", (json.dumps(data, ensure_ascii=False), float(ms), user, cid))
 
@@ -650,7 +657,7 @@ def run_scheduled_chat(user, task, cid):
 
 def run_scheduled(user, task):
     title = f"⏰ {task['name']} ({time.strftime('%d %b %H:%M')})"
-    cid = new_chat(user, title, task["prompt"], "⏳ Running now…")
+    cid, ans = new_chat(user, title, task["prompt"], "⏳ Running now…")
     status = "done"
     try:
         if task["kind"] == "research":
@@ -661,7 +668,7 @@ def run_scheduled(user, task):
                 j = Job(user, cid, title, task["prompt"], task.get("hours", 1), {})
                 JOBS[j.id] = j
                 j.thread.start()
-            set_chat_answer(user, cid, f"Research job {j.id} is running for up to {j.hours} hours. Its findings go to this "
+            set_chat_answer(user, cid, ans, f"Research job {j.id} is running for up to {j.hours} hours. Its findings go to this "
                                        "chat's notebook; a report is written when it ends.")
             j.thread.join()
             nb = "/reach/notebook/" + urllib.parse.quote(cid)
@@ -670,11 +677,11 @@ def run_scheduled(user, task):
             answer, used = run_scheduled_chat(user, task, cid)
             if used:
                 answer += "\n\n---\n*Scheduled task. Tools used: " + ", ".join(sorted(set(used))) + ".*"
-        set_chat_answer(user, cid, answer)
+        set_chat_answer(user, cid, ans, answer)
     except Exception as e:  # noqa: BLE001
         traceback.print_exc()
         status = f"failed: {e}"
-        set_chat_answer(user, cid, f"The scheduled task failed: {e}")
+        set_chat_answer(user, cid, ans, f"The scheduled task failed: {e}")
     try:
         reachdata.sched_update(user, task["id"], last_status=status, last_chat=cid, runs=int(task.get("runs") or 0) + 1)
     except ValueError:
@@ -1442,8 +1449,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path, query = url.path, urllib.parse.parse_qs(url.query)
         if path == "/reach/api/health":   # no sign-in: used by the updater to see that a new version started
             return self.send_json({"gateway": "ok", "model": "ok" if model_ok() else "down", "version": updater.installed_version()})
-        if not path.startswith("/reach/static/"):
-            ACTIVITY[0] = time.time()
         if path.startswith("/reach/static/"):
             return self.static(path[len("/reach/static/"):])
         if path.startswith("/reach/internal/"):
@@ -1469,6 +1474,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.command == "GET" and ("text/html" in accept or path in ("/", "/index.html")):
                 return self.redirect("/reach/login")
             return self.send_json({"error": "Please sign in again."}, 401)
+        # Chats, tool calls, uploads and forms are use; the open page's own polling (GET) is not.
+        if self.command in ("POST", "PUT", "DELETE") and (path in MODEL_PATHS or path == "/tools" or path.startswith("/reach/")):
+            ACTIVITY[0] = time.time()
+            me = object()
+            WORKING.add(me)
+            try:
+                return self.signed_in(user, path, query)
+            finally:
+                WORKING.discard(me)
+                ACTIVITY[0] = time.time()
+        return self.signed_in(user, path, query)
+
+    def signed_in(self, user, path, query):
         if path.startswith("/reach/api/"):
             return self.api(user, path[len("/reach/api/"):], query)
         if path == "/reach/account":
@@ -1583,12 +1601,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     store.q("update users set pw=? where name=?", (hash_pw(f["new"]), user))
                     msg = "Password changed."
             elif f.get("action") == "updates" and admin:
-                updater.set_mode(f.get("mode", "auto"))
+                msg = "Update settings saved."
+                try:
+                    updater.set_mode(f.get("mode", "auto"))
+                except OSError as e:
+                    msg = f"The update setting could not be saved: {e}"
                 if f.get("do") == "check":
                     updater.check(log)
                 elif f.get("do") == "install":
                     updater.STATE["approved"] = True
-                msg = "Update settings saved."
             elif f.get("action") == "depth":
                 depth.set_default(user, f.get("depth"))
                 msg = "Saved."
@@ -2101,9 +2122,13 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 if not cid:
                     return self.send_json({"error": "no id"}, 400)
                 name = conv.get("name") or ""
-                store.q("insert or replace into convs values(?,?,?,?,?)",
-                        (user, cid, float(obj.get("stamp") or conv.get("lastModified") or 0), name, data.decode("utf-8")))
-                store.q("delete from deleted where user=? and id=?", (user, cid))
+                with store.lock:
+                    have = store.q("select last_modified from convs where user=? and id=?", (user, cid), one=True)
+                    if have and have[0] > float(obj.get("base") or 0):   # changed by another device or a scheduled task
+                        return self.send_json({"error": "a newer version is in the account", "lm": have[0]}, 409)
+                    store.q("insert or replace into convs values(?,?,?,?,?)",
+                            (user, cid, float(obj.get("stamp") or conv.get("lastModified") or 0), name, data.decode("utf-8")))
+                    store.q("delete from deleted where user=? and id=?", (user, cid))
                 nb = nbcore.nb_dir(user, cid)
                 if os.path.isdir(nb) and name:
                     nbcore.ensure(nb, name, cid)
@@ -2756,7 +2781,7 @@ def main():
     threading.Thread(target=reach_backup.loop, args=(lambda: not BUSY and running_job() is None and not SCHED_RUNNING
 , log), daemon=True, name="backup").start()
     if os.environ.get("REACH_NO_SCHEDULER") != "1":   # test copies never update themselves
-        threading.Thread(target=updater.loop, args=(lambda quiet: time.time() - ACTIVITY[0] >= quiet and not BUSY
+        threading.Thread(target=updater.loop, args=(lambda quiet: time.time() - ACTIVITY[0] >= quiet and not BUSY and not WORKING
                                                     and running_job() is None and not SCHED_RUNNING, log),
                          daemon=True, name="updater").start()
     srv.serve_forever()
