@@ -32,7 +32,7 @@ namespace ReachCode
                         if (code.Trim().Length == 0) return ToolResult.Err("No code given.");
                         var r = Ask("run", Json.D("code", code, "title", Json.Str(a, "title", "")), 120, stopped);
                         var error = Json.Str(r, "error");
-                        var text = (error != null ? "The step failed; what it did before that stays (Ctrl+Z in Blender takes it back):\n" + error + "\n" : "Done.\n") +
+                        var text = (error != null ? "The step failed, so the map is as it was before it:\n" + error + "\n" : "Done.\n") +
                                    (Json.Str(r, "output", "").Length > 0 ? "Output:\n" + Json.Str(r, "output") + "\n" : "") + Describe(r);
                         return new ToolResult { Text = text, IsError = error != null };
                     }
@@ -41,7 +41,7 @@ namespace ReachCode
                         var from = Json.Str(a, "from", "iso");
                         var r = Ask("view", Json.D("from", from), 60, stopped);
                         // a data: line is how the chat page turns a tool's picture into one the model sees
-                        return ToolResult.Ok("Blender's 3D view (" + from + "):\ndata:image/png;base64," + Json.Str(r, "png"));
+                        return ToolResult.Ok("Blender's 3D view (" + from + (from == "t" || from == "ct" ? "; zones and markers hidden" : "; T buy zone orange, CT buy zone blue, bomb site A red, B purple, spawns and lamps yellow") + "):\ndata:image/png;base64," + Json.Str(r, "png"));
                     }
                 case "map_export": return Export(a, project, stopped);
                 case "map_compile": return Compile(a, stopped);
@@ -61,7 +61,8 @@ namespace ReachCode
             var ents = Json.Sub(r, "entities");
             return "Map in Blender now: " + Json.Int(r, "blocks", 0) + " block(s)" +
                    (Json.Arr(r, "names").Count > 0 ? " (" + string.Join(", ", Json.Arr(r, "names").Select(Convert.ToString)) + ")" : "") +
-                   (ents != null && ents.Count > 0 ? "; " + string.Join(", ", ents.Select(e => e.Value + " x " + e.Key)) : "") + ".";
+                   (ents != null && ents.Count > 0 ? "; " + string.Join(", ", ents.Select(e => e.Value + " x " + e.Key)) : "") + "." +
+                   (Json.Arr(r, "look").Count > 0 ? "\nReach checked the places and found real faults. Put these right before you say it is done: " + string.Join("; ", Json.Arr(r, "look").Select(Convert.ToString)) + "." : "");
         }
 
         static Dictionary<string, object> Link()
@@ -130,6 +131,8 @@ namespace ReachCode
                                                 "--python \"" + Path.Combine(Addons.Folder(Id), "reach_blender.py") + "\"") { UseShellExecute = false, WorkingDirectory = project };
             psi.EnvironmentVariables["REACH_BLENDER_SECRET"] = Text.RandomId(24);
             psi.EnvironmentVariables["REACH_BLENDER_LINK"] = LinkFile;
+            // its settings, recent files and caches go here, not into the user's own Blender settings
+            psi.EnvironmentVariables["BLENDER_USER_RESOURCES"] = Paths.Dir(Path.Combine(Paths.Local, "blender"));
             var p = Process.Start(psi);
             for (int i = 0; i < 300; i++)
             {

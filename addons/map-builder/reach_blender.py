@@ -33,6 +33,7 @@ LINK_FILE = os.environ.pop("REACH_BLENDER_LINK", "")
 JOBS = queue.Queue()
 MAP = "Map"                        # everything in this collection is part of the map
 COLORS = {"concrete": (.45, .45, .45), "light": (.75, .75, .75), "dark": (.2, .2, .2), "grid": (.8, .5, .2)}
+ZONE_COLORS = {"buy_t": (1, .5, .05, .3), "buy_ct": (.1, .4, 1, .3), "bomb_a": (1, .08, .08, .3), "bomb_b": (.75, .1, 1, .3)}
 VMATS = {"concrete": "materials/dev/reflectivity_30.vmat", "light": "materials/dev/reflectivity_70.vmat",
          "dark": "materials/dev/reflectivity_10.vmat", "grid": "materials/dev/dev_measuregeneric01.vmat"}
 
@@ -45,6 +46,50 @@ def collection():
     if c.name not in bpy.context.scene.collection.children:
         bpy.context.scene.collection.children.link(c)
     return c
+
+
+# A name, team or zone kind used again in a later step replaces what had it; within one step the things add up, so a loop
+# can make many. What is replaced is only set aside until the step ends well: a failed step changes nothing.
+STEP = {"old": set(), "aside": []}
+
+
+def set_aside(which):
+    c = collection()
+    for ob in [o for o in c.all_objects if which(o)]:
+        if ob.session_uid in STEP["old"]:
+            STEP["aside"].append((ob, ob.name))
+            ob.name = "replaced"
+            for home in list(ob.users_collection):
+                home.objects.unlink(ob)
+        else:
+            bpy.data.objects.remove(ob, do_unlink=True)
+
+
+def replaces(part):
+    set_aside(lambda o: o.get("reach_part") == part and o.session_uid in STEP["old"])
+
+
+def belongs(obs, part):
+    for ob in obs:
+        ob["reach_part"] = part
+    return obs
+
+
+def begin_step():
+    STEP.update(old={o.session_uid for o in bpy.data.objects}, aside=[])
+
+
+def end_step(good):
+    if not good:
+        for ob in [o for o in collection().all_objects if o.session_uid not in STEP["old"]]:
+            bpy.data.objects.remove(ob, do_unlink=True)
+    for ob, name in STEP["aside"]:
+        if good:
+            bpy.data.objects.remove(ob, do_unlink=True)
+        else:
+            collection().objects.link(ob)
+            ob.name = name
+    STEP.update(old=set(), aside=[])
 
 
 def material(name="concrete", vmat=None, color=None):
@@ -64,6 +109,7 @@ def box(name, at, size, mat="concrete"):
     x, y, z = (float(v) / 2 for v in size)
     if min(x, y, z) <= 0:
         raise ValueError("size must be three numbers above 0")
+    replaces(name)
     mesh = bpy.data.meshes.new(name)
     verts = [(-x, -y, 0), (x, -y, 0), (x, y, 0), (-x, y, 0), (-x, -y, 2 * z), (x, -y, 2 * z), (x, y, 2 * z), (-x, y, 2 * z)]
     mesh.from_pydata(verts, [], [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)])
@@ -71,6 +117,7 @@ def box(name, at, size, mat="concrete"):
     ob = bpy.data.objects.new(name, mesh)
     ob.location = at
     collection().objects.link(ob)
+    belongs([ob], name)
     return ob
 
 
@@ -81,6 +128,7 @@ def wall(name, start, end, height, thick=16, z=0, openings=(), mat="light"):
     length = (b - a).length
     if length < 1:
         raise ValueError("the wall has no length")
+    replaces(name)
     parts, at = [], 0.0
     for along, width, bottom, top in sorted(openings):
         left, right = along - width / 2, along + width / 2
@@ -102,14 +150,17 @@ def wall(name, start, end, height, thick=16, z=0, openings=(), mat="light"):
         ob = box(name if len(parts) == 1 else f"{name}_{i + 1}", (p.x, p.y, z + low), (right - left, thick, high - low), mat)
         ob.rotation_euler = (0, 0, angle)
         made.append(ob)
-    return made
+    return belongs(made, name)
 
 
 def room(name, at, size, thick=16, doors=(), ceiling=True, floor_mat="concrete", wall_mat="light"):
     """A room. at = the middle of the floor's top side, size = inside (x, y, z). doors = [(side, along, width, height)]:
-    side is "n" (+y), "s" (-y), "e" (+x) or "w" (-x); along is the offset from the middle of that wall."""
+    side is "n" (+y), "s" (-y), "e" (+x) or "w" (-x); along is the offset from the middle of that wall; without a height
+    a door is 112 high."""
+    doors = [tuple(d) if len(d) != 3 else (*d, 112) for d in doors]
     x, y, z = (float(v) for v in at)
     sx, sy, sz = (float(v) for v in size)
+    replaces(name)
     ox, oy = sx / 2 + thick, sy / 2 + thick
     made = [box(name + "_floor", (x, y, z - thick), (2 * ox, 2 * oy, thick), floor_mat)]
     if ceiling:
@@ -119,12 +170,12 @@ def room(name, at, size, thick=16, doors=(), ceiling=True, floor_mat="concrete",
              "e": ((x + sx / 2 + mid, y - sy / 2), (x + sx / 2 + mid, y + sy / 2), sy / 2),
              "w": ((x - sx / 2 - mid, y - sy / 2), (x - sx / 2 - mid, y + sy / 2), sy / 2)}
     for d in doors:
-        if d[0] not in sides:
-            raise ValueError('a door\'s side must be "n", "s", "e" or "w"')
+        if len(d) != 4 or d[0] not in sides:
+            raise ValueError('a door is (side, along, width, height) and its side "n", "s", "e" or "w"')
     for side, (start, end, half) in sides.items():
         openings = [(half + d[1], d[2], 0, d[3]) for d in doors if d[0] == side]
         made += wall(f"{name}_{side}", start, end, sz, thick, z, openings, wall_mat)
-    return made
+    return belongs(made, name)
 
 
 def _marker(name, shape, at, yaw, cls, props, size):
@@ -133,6 +184,7 @@ def _marker(name, shape, at, yaw, cls, props, size):
     ob.empty_display_size = size
     ob.location = at
     ob.rotation_euler = (0, 0, math.radians(yaw))
+    ob.show_in_front = True      # a zone around it doesn't hide it
     ob["cs2_class"] = cls
     for k, v in props.items():
         ob["cs2_" + k] = str(v)
@@ -150,28 +202,31 @@ def spawn(team, at, yaw=0):
 
 
 def spawns(team, at, count=5, yaw=0, gap=64):
-    """A row of player starts, side by side, with their middle at at."""
+    """A row of player starts, side by side, with their middle at at. Replaces that team's earlier ones."""
+    set_aside(lambda o: kind_of(o) in TEAM_OF and TEAM_OF[kind_of(o)][0] == str(team).upper() and o.session_uid in STEP["old"])
     side = Vector((-math.sin(math.radians(yaw)), math.cos(math.radians(yaw))))
     return [spawn(team, (at[0] + side.x * gap * (i - (count - 1) / 2), at[1] + side.y * gap * (i - (count - 1) / 2), at[2]), yaw) for i in range(count)]
 
 
 def light(at, lumens=1500, reach=1024, color=(255, 255, 255)):
-    """A lamp inside the map."""
+    """A lamp inside the map. Replaces one at the same place."""
+    set_aside(lambda o: kind_of(o) == "light_omni2" and o.session_uid in STEP["old"] and (o.location - Vector(at)).length < 1)
     return _marker("light", "SPHERE", at, 0, "light_omni2",
                    {"brightness_units": 1, "brightness_lumens": lumens, "range": reach, "colormode": 0, "color": " ".join(str(int(c)) for c in color),
                     "directlight": 1, "castshadows": 2, "enabled": 1}, 16)
 
 
 def zone(kind, at, size):
-    """An area: "buy_t", "buy_ct", "bomb_a" or "bomb_b". at = the middle of its bottom side, size = (x, y, z)."""
+    """An area: "buy_t", "buy_ct", "bomb_a" or "bomb_b". at = the middle of its bottom side, size = (x, y, z); without z it
+    is 128 high."""
+    size = tuple(size) if len(size) != 2 else (*size, 128)
     found = {"buy_t": ("func_buyzone", {"TeamNum": 2}), "buy_ct": ("func_buyzone", {"TeamNum": 3}),
              "bomb_a": ("func_bomb_target", {"bomb_site_designation": 0}), "bomb_b": ("func_bomb_target", {"bomb_site_designation": 1})}.get(kind)
     if not found:
         raise ValueError("kind must be buy_t, buy_ct, bomb_a or bomb_b")
-    ob = box("zone_" + kind, at, size, "zone")
+    ob = box("zone_" + kind, at, size, "zone_" + kind)
     ob.data.materials[0]["vmat"] = vmap.TRIGGER_MATERIAL
-    ob.data.materials[0].diffuse_color = (1, .6, .1, .3)
-    ob.display_type = "WIRE"
+    ob.data.materials[0].diffuse_color = ZONE_COLORS[kind]
     ob["cs2_class"] = found[0]
     for k, v in found[1].items():
         ob["cs2_" + k] = str(v)
@@ -181,8 +236,18 @@ def zone(kind, at, size):
 
 def clear():
     """Removes everything in the map."""
-    for ob in list(collection().all_objects):
-        bpy.data.objects.remove(ob, do_unlink=True)
+    set_aside(lambda o: True)
+
+
+def remove(name):
+    """Takes away a room, wall, box, zone or lamp by its name, or one part of a room."""
+    found = [o for o in collection().all_objects if name in (o.name, o.get("reach_part"))]
+    if not found:
+        raise ValueError(f"nothing in the map is called {name}")
+    set_aside(lambda o: o in found)
+
+
+TEAM_OF = {"info_player_terrorist": ("T", "2"), "info_player_counterterrorist": ("CT", "3")}
 
 
 def prefixed(ob):
@@ -193,7 +258,7 @@ def kind_of(ob):
     return ob.get("cs2_class")
 
 
-STEPS = {f.__name__: f for f in (material, box, wall, room, spawn, spawns, light, zone, clear)}
+STEPS = {f.__name__: f for f in (material, box, wall, room, spawn, spawns, light, zone, remove, clear)}
 
 
 # ---------------------------------------------------------------- reading the scene
@@ -273,6 +338,66 @@ def problems(meshes, ents):
     return out
 
 
+def placing():
+    """What stands wrong in the map, in plain words: the model reads it after each step. Only plain blocks are looked at."""
+    solid, areas, starts, lamps = [], [], [], []
+    for ob in collection().all_objects:
+        cls = kind_of(ob)
+        if ob.type != "MESH":
+            (starts if cls in TEAM_OF else lamps if cls == "light_omni2" else []).append(ob)
+            continue
+        if len(ob.data.vertices) != 8 or abs(ob.matrix_world.determinant()) < 1e-9:
+            continue
+        local = [Vector(c) for c in ob.bound_box]
+        world = [ob.matrix_world @ c for c in local]
+        turn = math.degrees(ob.matrix_world.to_euler().z) % 90
+        (areas if cls else solid).append({
+            "ob": ob, "back": ob.matrix_world.inverted(), "straight": min(turn, 90 - turn) < .1,
+            "in": [(min(c[i] for c in local), max(c[i] for c in local)) for i in range(3)],
+            "out": [(min(c[i] for c in world), max(c[i] for c in world)) for i in range(3)]})
+
+    def holds(b, p):
+        q = b["back"] @ Vector(p)
+        return all(b["in"][i][0] + .01 < q[i] < b["in"][i][1] - .01 for i in range(3))
+
+    def shared(a, b):
+        return [min(a["out"][i][1], b["out"][i][1]) - max(a["out"][i][0], b["out"][i][0]) for i in range(3)]
+
+    out, outside = [], {}
+    for ob in starts:
+        x, y, z = ob.matrix_world.translation
+        z -= 8   # spawn() puts the marker 8 above the floor
+        body = [(x + dx, y + dy, z + dz) for dx in (-15, 0, 15) for dy in (-15, 0, 15) for dz in (4, 36, 70)]
+        hit = next((b for b in solid if any(holds(b, p) for p in body)), None)
+        if hit:
+            out.append(f"{ob.name} at ({x:g}, {y:g}) is inside {hit['ob'].name}: that player would be stuck")
+        elif not any(holds(b, (x, y, z - d)) for b in solid for d in (2, 16, 32)):
+            out.append(f"{ob.name} at ({x:g}, {y:g}) has no floor under it")
+        team = TEAM_OF[kind_of(ob)]
+        mine = [b for b in areas if b["ob"].get("cs2_class") == "func_buyzone" and str(b["ob"].get("cs2_TeamNum")) == team[1]]
+        if mine and not any(holds(b, (x, y, z + 36)) for b in mine):
+            outside.setdefault(team[0], []).append(ob)
+    for team, obs in outside.items():
+        out.append(f"{len(obs)} {team} spawn(s) stand outside the {team} buy zone, so those players can't buy")
+    for ob in lamps:
+        hit = next((b for b in solid if holds(b, ob.matrix_world.translation)), None)
+        if hit:
+            out.append(f"the lamp {ob.name} is inside {hit['ob'].name}")
+    for a in areas:
+        for b in solid:
+            s = shared(a, b)
+            if b["straight"] and s[0] > 4 and s[1] > 4 and s[2] >= 72 and max(b["out"][i][1] - b["out"][i][0] for i in (0, 1)) >= 128:
+                out.append(f"{b['ob'].name} runs through {a['ob'].name}")
+    for i, a in enumerate(solid[:400]):
+        for b in solid[:i]:
+            s = shared(a, b)
+            if a["straight"] and b["straight"] and min(s) > 0:
+                size = min(math.prod(q["out"][k][1] - q["out"][k][0] for k in range(3)) for q in (a, b))
+                if math.prod(s) > .3 * size:
+                    out.append(f"{a['ob'].name} and {b['ob'].name} are partly the same space")
+    return out[:10] + ([f"and {len(out) - 10} more"] if len(out) > 10 else [])
+
+
 # ---------------------------------------------------------------- the requests
 def view3d():
     """The window, area and region of the 3D view."""
@@ -288,9 +413,12 @@ def prepare_view():
     space = area.spaces.active
     space.clip_start, space.clip_end = 1, 100000
     space.overlay.grid_scale = 64
+    space.overlay.show_cursor = False
     space.shading.type = "SOLID"
     space.shading.color_type = "MATERIAL"
     space.shading.show_cavity = True
+    for theme in bpy.context.preferences.themes[:1]:   # spawns and lamps in yellow; this Blender has settings of its own
+        theme.view_3d.empty = (1, .9, .1)
 
 
 def look(where):
@@ -322,7 +450,7 @@ def op_status(a):
     for o in collection().all_objects:
         if kind_of(o):
             ents[kind_of(o)] = ents.get(kind_of(o), 0) + 1
-    return {"blender": bpy.app.version_string, "file": bpy.data.filepath, "blocks": len(meshes), "names": meshes[:60], "entities": ents}
+    return {"blender": bpy.app.version_string, "file": bpy.data.filepath, "blocks": len(meshes), "names": meshes[:60], "entities": ents, "look": placing()}
 
 
 PLAIN = {"range", "len", "min", "max", "abs", "round", "enumerate", "zip", "print", "int", "float", "str", "list", "tuple", "sorted", "sum"}
@@ -371,11 +499,13 @@ def op_run(a):
     out = io.StringIO()
     env = {"__name__": "__reach_step__", "bpy": bpy, "math": math, "Vector": Vector, "Euler": Euler, **STEPS}
     error = None
+    begin_step()
     with contextlib.redirect_stdout(out):
         try:
             exec(compile(a["code"], "<step>", "exec"), env)   # the app asked the user, or the user's mode allows it
         except Exception:   # noqa: BLE001 - the model reads it and tries again
             error = "".join(traceback.format_exception(*sys.exc_info())[2:])[-3000:] or str(sys.exc_info()[1])
+    end_step(error is None)
     bpy.context.view_layer.update()
     win, area, region = view3d()
     with bpy.context.temp_override(window=win, area=area, region=region):
@@ -391,9 +521,9 @@ def op_view(a):
     hidden = []
     if where != "current":
         look(where)
-    if where in ("iso", "top"):   # take the roof off so the inside shows
+    if where != "current":   # from above without the roof; through a player's eyes without the zones
         for o in collection().all_objects:
-            if "ceiling" in o.name.lower() and not o.hide_get():
+            if ("ceiling" in o.name.lower() if where in ("iso", "top") else o.type != "MESH" or kind_of(o)) and not o.hide_get():
                 o.hide_set(True)
                 hidden.append(o)
     r = bpy.context.scene.render
@@ -434,7 +564,7 @@ def op_export(a):
     if a.get("blend"):
         bpy.ops.wm.save_as_mainfile(filepath=a["blend"], copy=True, check_existing=False)
         saved = a["blend"]
-    return {"blocks": len(meshes), "entities": len(ents), "warnings": warn + w.notes, "blend": saved}
+    return {"blocks": len(meshes), "entities": len(ents), "warnings": warn + placing() + w.notes, "blend": saved}
 
 
 OPS = {"status": op_status, "check": op_check, "run": op_run, "view": op_view, "export": op_export}
