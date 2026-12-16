@@ -613,6 +613,19 @@ namespace ReachCode
             if (OnChange != null) OnChange(ch);
         }
 
+        // The list of changes sits beside their backups, for after a restart.
+        string ListFile { get { return Path.Combine(Paths.Checkpoints, SessionId, "changes.json"); } }
+        public void Save()
+        {
+            try { lock (Changes) File.WriteAllText(Path.Combine(Dir, "changes.json"), Json.Write(Json.D("changes", Changes))); }
+            catch (Exception e) { Log.W("save changes: " + e.Message); }
+        }
+        public void Load()
+        {
+            try { if (File.Exists(ListFile)) lock (Changes) Changes.AddRange(Json.Arr(Json.Obj(File.ReadAllText(ListFile)), "changes").OfType<Dictionary<string, object>>()); }
+            catch (Exception e) { Log.W("load changes: " + e.Message); }
+        }
+
         public string Undo(string id)
         {
             lock (Changes)

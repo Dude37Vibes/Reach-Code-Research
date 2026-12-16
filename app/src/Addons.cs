@@ -191,7 +191,7 @@ namespace ReachCode
                     string err;
                     errors.TryGetValue(id, out err);
                     return (object)Json.D("id", id, "name", a != null ? a.Name : id, "description", a != null ? a.Description : "", "needs", a != null ? a.Needs : "",
-                        "size", a != null ? a.File.Size : 0, "requires", have ? Requirements(id) : new List<object>(), "installed", have, "active", Active(id), "working", working == id, "error", err,
+                        "size", a != null ? a.File.Size + a.Fetches : 0, "requires", have ? Requirements(id) : new List<object>(), "installed", have, "active", Active(id), "working", working == id, "error", err,
                         "update", have && a != null && InstalledSha(id) != a.File.Sha256,
                         "offer", !have && a != null && working != id && Json.Str(no, id) != version);
                 }).Where(x => x != null).ToList();

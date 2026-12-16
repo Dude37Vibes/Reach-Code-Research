@@ -29,7 +29,7 @@ namespace ReachShared
 
         public class Asset { public string Name, Url; public long Size; public string Sha256; }
         /// <summary>An optional add-on of a release: a zip for one part of Reach ("app" or "server").</summary>
-        public class Addon { public string Id, Name, Description, Needs, Part; public Asset File; }
+        public class Addon { public string Id, Name, Description, Needs, Part; public Asset File; public long Fetches; }
         public class Info { public string Version, Tag, Notes; public Asset Server, App; public List<Addon> Addons = new List<Addon>(); public Dictionary<string, object> Manifest; }
 
         /// <summary>An address outside Reach's list. Trying again can't help, so it isn't retried.</summary>
@@ -131,7 +131,7 @@ namespace ReachShared
                 var file = a["file"] as string;
                 if (file == null || !urls.ContainsKey(file)) continue;
                 info.Addons.Add(new Addon { Id = a["id"] as string, Name = a["name"] as string, Part = a["part"] as string,
-                    Description = a["description"] as string, Needs = a["needs"] as string,
+                    Description = a["description"] as string, Needs = a["needs"] as string, Fetches = a.ContainsKey("fetches") ? Convert.ToInt64(a["fetches"]) : 0,
                     File = new Asset { Name = file, Url = urls[file], Size = Convert.ToInt64(a["size"]), Sha256 = ((string)a["sha256"]).ToLowerInvariant() } });
             }
         }

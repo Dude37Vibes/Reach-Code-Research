@@ -61,18 +61,27 @@ namespace ReachCode
                         ch.Project = Json.Str(c, "project");
                         var mode = Json.Str(c, "mode", "ask");
                         ch.Mode = Modes.Contains(mode) ? mode : "ask";
+                        // its file changes too, so Undo and Rewind still work after a restart (the app also restarts for updates)
+                        var cp = Json.Str(c, "backups");
+                        if (cp == null || !Regex.IsMatch(cp, @"\Achat-[A-Za-z0-9_.-]+\z")) continue;
+                        ch.Cp.SessionId = cp;
+                        ch.Turn = ch.Cp.Turn = Json.Int(c, "turn", 0);
+                        ch.Cp.Load();
+                        ch.Changes.AddRange(ch.Cp.Changes);
                     }
             }
             catch { }
         }
 
+        static readonly object saving = new object();
         void SaveChats()
         {
             try
             {
                 Dictionary<string, object> m;
-                lock (chats) m = chats.Values.Where(c => c.Project != null || c.Mode != "ask").ToDictionary(c => c.Id, c => (object)Json.D("project", c.Project, "mode", c.Mode));
-                File.WriteAllText(ChatsFile, Json.Write(Json.D("last", lastProject, "chats", m)));
+                lock (chats) m = chats.Values.Where(c => c.Project != null || c.Mode != "ask").ToDictionary(c => c.Id, c => (object)(c.Cp.Changes.Count == 0 ? Json.D("project", c.Project, "mode", c.Mode)
+                    : Json.D("project", c.Project, "mode", c.Mode, "backups", c.Cp.SessionId, "turn", c.Turn)));
+                lock (saving) File.WriteAllText(ChatsFile, Json.Write(Json.D("last", lastProject, "chats", m)));
             }
             catch (Exception e) { Log.W("save chats: " + e.Message); }
         }
@@ -95,9 +104,9 @@ namespace ReachCode
             }
         }
 
-        static void Watch(Chat chat)
+        void Watch(Chat chat)
         {
-            chat.Cp.OnChange = ch => { lock (chat.Changes) if (!chat.Changes.Contains(ch)) chat.Changes.Add(ch); };
+            chat.Cp.OnChange = ch => { lock (chat.Changes) if (!chat.Changes.Contains(ch)) chat.Changes.Add(ch); chat.Cp.Save(); SaveChats(); };
         }
 
         public bool Busy { get { lock (pending) return running > 0 || pending.Count > 0 || Tools.Background.Values.Any(b => !b.P.HasExited); } }
@@ -144,7 +153,7 @@ namespace ReachCode
             {
                 case "/rc/context":
                     current = chat.Id;
-                    if (Json.Bool(b, "newTurn", false)) { chat.Turn++; chat.Cp.Turn = chat.Turn; }
+                    if (Json.Bool(b, "newTurn", false)) { chat.Turn++; chat.Cp.Turn = chat.Turn; if (chat.Cp.Changes.Count > 0) SaveChats(); }
                     return Response.JsonOf(State(chat));
                 case "/rc/state": return Response.JsonOf(State(chat));
                 case "/rc/update":
@@ -297,6 +306,8 @@ namespace ReachCode
         // The list never changes while the app runs, so a chat's tools are the same from its first message to its last.
         public static readonly string[] ToolNames = { "read_file", "write_file", "edit_file", "multi_edit", "list_dir", "glob", "grep", "run_command", "command_output", "stop_command", "todo_write", "search_project", "task" };
         static List<object> toolList;
+        /// <summary>Every tool the page gets from this app, with those of installed add-ons.</summary>
+        public static List<string> ListedTools() { return ToolList().OfType<Dictionary<string, object>>().Select(t => Json.Str(t, "name")).ToList(); }
         static List<object> ToolList()
         {
             if (toolList != null) return toolList;
@@ -319,6 +330,7 @@ namespace ReachCode
                 if (!byName.TryGetValue(n, out f)) continue;
                 var desc = Json.Str(f, "description", "");
                 if (n == "read_file") desc = "Read a text file from the user's PC (the project folder they chose in the chat header). Returns numbered lines; use offset and limit for long files. The first call in a chat also returns the project's instructions (REACH.md, or the instruction file some other coding agents use) and a short map of its files.";
+                if (n == "grep" && Addons.Active(CodeNav.Id)) desc += " For a Python function, class, method or variable use code_references or code_definition instead: they give exactly its uses, without comments, strings and other things of the same name.";
                 if (n == "run_command") desc += " Commands that change things wait for the user's approval in the chat.";
                 list.Add(Json.D("name", n, "description", desc, "inputSchema", Json.Sub(f, "parameters") ?? Json.D("type", "object")));
             }
@@ -387,7 +399,7 @@ namespace ReachCode
                 case "multi_edit": r = MultiEdit(args, project, chat.Cp); break;
                 case "list_dir": r = Tools.ListDir(args, project); break;
                 case "glob": r = Tools.Glob(args, project); break;
-                case "grep": r = Tools.Grep(args, project); if (Addons.Active(CodeNav.Id)) CodeNav.Hint(args, r); break;
+                case "grep": r = Tools.Grep(args, project); if (Addons.Active(CodeNav.Id)) CodeNav.AddTo(args, r, project, () => Interlocked.Read(ref stopEpoch) != epoch); break;
                 case "search_project": r = Search.Run(args, project, Search.Near); break;
                 case "run_command":
                     {

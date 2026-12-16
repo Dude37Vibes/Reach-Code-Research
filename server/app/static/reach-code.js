@@ -172,7 +172,7 @@
       <label>Update automatically <select data-u="mode"><option value="auto">yes</option><option value="ask">ask me first</option><option value="off">off</option></select></label>
       <p><button data-u="check">Check now</button> ${u.state === 'ready' && u.mode === 'ask' ? '<button data-u="install">Install now</button>' : ''} <button data-u="close">Close</button></p>` + (extra.length ? '<h4>Add-ons</h4>' : '') + extra.map((a) => `<div class="rc-addon"><b>${esc(a.name)}</b>: ${
         a.working ? 'installing…' : a.installed ? (a.active ? 'installed' : 'installed; quit Reach App (right-click its icon by the clock) and open it again to use it') : 'not installed'}
-      ${a.description ? `<p>${esc(a.description)} ${esc(a.needs)}</p>` : ''}${a.error ? `<p>Failed: ${esc(a.error)}</p>` : ''}${needs(a)}
+      ${a.description ? `<p>${esc(a.description)}</p><p>Needs: ${esc(a.needs)}</p>` : ''}${a.error ? `<p>Failed: ${esc(a.error)}</p>` : ''}${needs(a)}
       ${a.working ? '' : (!a.installed || a.update ? `<button data-x="install" data-id="${esc(a.id)}">${a.installed ? 'Update' : 'Install'} (${kb(a.size)})</button> ` : '') + (a.installed ? `<button data-x="remove" data-id="${esc(a.id)}">Remove</button>` : '')}</div>`).join('');
     pop.querySelectorAll('button[data-x]').forEach((b) => b.onclick = async () => { if (b.dataset.x !== 'look') await addons({ id: b.dataset.id, do: b.dataset.x }); appUpdates(); });
     if (extra.some((a) => a.working)) setTimeout(() => { if (open === 'app') appUpdates(); }, 2000);

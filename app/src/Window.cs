@@ -199,7 +199,7 @@ namespace ReachCode
                    "enabled:true,useProxy:false,headers:JSON.stringify({'X-Reach-Code-Secret':I.secret})});" +
                    "c.mcpServers=JSON.stringify(L);localStorage.setItem('LlamaUi.config',JSON.stringify(c));" +
                    // the app shows its own approval cards (with the exact command or diff), so the page doesn't ask a second time
-                   "var T=" + Json.Write(CodeService.ToolNames) + ",A=JSON.parse(localStorage.getItem('LlamaUi.alwaysAllowedTools')||'[]');if(!Array.isArray(A))A=[];" +
+                   "var T=" + Json.Write(CodeService.ListedTools()) + ",A=JSON.parse(localStorage.getItem('LlamaUi.alwaysAllowedTools')||'[]');if(!Array.isArray(A))A=[];" +
                    "for(var i=0;i<T.length;i++){var k='mcp-reach-code-pc:'+T[i];if(A.indexOf(k)<0)A.push(k);}localStorage.setItem('LlamaUi.alwaysAllowedTools',JSON.stringify(A));" +
                    "}catch(e){console.warn('[reach code] boot',e);}})();";
         }

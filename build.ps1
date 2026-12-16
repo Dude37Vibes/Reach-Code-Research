@@ -88,8 +88,9 @@ $addons = foreach ($d in Get-ChildItem (Join-Path $root 'addons') -Directory) {
     try { Get-ChildItem $d.FullName -File | ForEach-Object { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($az, $_.FullName, $_.Name, 'Optimal') } }
     finally { $az.Dispose() }
     $i = Get-Item (Join-Path $dist $name)
+    $fetch = if ($info.program) { [long]$info.program.size } else { 0 }     # a program the add-on downloads when it is installed
     [ordered]@{ id = $info.id; name = $info.name; part = $info.part; description = $info.description; needs = $info.needs
-                file = $name; size = $i.Length; sha256 = (Get-FileHash $i.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+                file = $name; size = $i.Length; fetches = $fetch; sha256 = (Get-FileHash $i.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
 }
 
 # ---------------------------------------------------------------- manifest.json

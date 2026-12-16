@@ -59,12 +59,26 @@ namespace ReachCode
             catch (Exception e) { Log.W("code navigation: " + e.Message); return ToolResult.Err("The language server didn't answer (" + e.Message + "). Use grep instead."); }
         }
 
-        /// <summary>A text search for one Python name: its result says that the exact tool exists, once the add-on is there.</summary>
-        public static void Hint(Dictionary<string, object> args, ToolResult r)
+        /// <summary>A text search for one Python name: its result also gets the exact answer, so it helps whichever tool was chosen.
+        /// With one definition the code that uses it; with several, where each is, to ask about the right one.</summary>
+        public static void AddTo(Dictionary<string, object> args, ToolResult r, string project, Func<bool> cancelled)
         {
             if (r.IsError || !Addons.Installed(Id) || !Regex.IsMatch(r.Text, @"\.pyi?:\d+: ")) return;
-            var m = Regex.Match(Json.Str(args, "pattern", ""), @"^(?:\\b)?(?:(?:async )?(?:def|class)\s+)?([A-Za-z_]\w{2,}(?:\\?\.[A-Za-z_]\w*)?)(?:\\b)?(?:\\?\()?$");
-            if (m.Success) r.Text += "\n[This is a text search. For exactly the code that uses or defines this name, without others of the same name, call code_references or code_definition with symbol \"" + m.Groups[1].Value.Replace("\\", "") + "\" (or file.name, Class.name).]";
+            var m = Regex.Match(Json.Str(args, "pattern", ""), @"^(?:\\b)?(?:(?:async )?(?:def|class)\s+)?([A-Za-z_]\w{2,}(?:\\?\.[A-Za-z_]\w*)?)(?:\\b)?(?:\\s[*+]?)?(?:\\?\(|\[\(\])?$");
+            if (!m.Success) return;
+            var symbol = m.Groups[1].Value.Replace("\\", "");
+            var sw = Stopwatch.StartNew();
+            Func<bool> late = () => cancelled() || sw.ElapsedMilliseconds > 6000;       // an extra, so it never holds the search up for long
+            var found = Call("code_definition", Json.D("symbol", symbol), project, late);
+            if (found.IsError || !found.Text.StartsWith("Defined at:")) return;
+            int places = found.Text.Split('\n').Count(l => l.StartsWith("- "));
+            if (places > 1)
+            {
+                r.Text += "\n\n[" + places + " different things in this project are called " + symbol + ". For the uses of one of them, call code_references with path and line from this list, or symbol \"file.name\" or \"Class.name\":]\n" + Text.Cap(found.Text.Substring(found.Text.IndexOf('\n') + 1), 1500);
+                return;
+            }
+            var uses = Call("code_references", Json.D("symbol", symbol), project, late);
+            if (!uses.IsError) r.Text += "\n\n[From code_references, which reads the code and leaves out comments, text and other things with this name:]\n" + Text.Cap(uses.Text, 3000);
         }
 
         static ToolResult Problems(Server s, string given, string project, Func<bool> cancelled)

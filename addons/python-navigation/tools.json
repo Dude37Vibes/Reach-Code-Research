@@ -1,7 +1,7 @@
 [
  {
   "name": "code_definition",
-  "description": "Python: where a class, function, method or variable is defined. Understands imports and classes, unlike grep.",
+  "description": "Find where a Python class, function, method or variable is defined. Use this instead of grep for Python names: it understands imports and classes.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -25,7 +25,7 @@
  },
  {
   "name": "code_references",
-  "description": "Python: every place that uses a class, function, method or variable, also through imports. Use it before renaming or changing something.",
+  "description": "Find every place that uses a Python class, function, method or variable, also through imports. Use this instead of grep whenever you are asked where something is used, and before renaming or changing it. Give file.name or Class.name when several things share the name, e.g. symbol \"cart.total\".",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -54,7 +54,8 @@
    "type": "object",
    "properties": {
     "path": {
-     "type": "string"
+     "type": "string",
+     "description": "The Python file to check, e.g. shop/cart.py"
     }
    },
    "required": [

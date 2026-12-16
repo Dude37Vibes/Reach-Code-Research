@@ -219,7 +219,10 @@ def after(t):
                     "As soon as the sources so far agree on the answer, stop and answer; don't look for more confirmation.]")
         if first:
             return ("[Deep search: use different sources and phrasings, and check each important fact in two independent sources. "
-                    "Once that is done, stop and answer.]")
+                    "Open the pages you rely on: a search result's few lines aren't a source you have read. Once that is done, stop and answer.]")
+        if t["searches"] >= 4 and t["pages"] * 3 < t["searches"]:
+            return (f"[Deep search: {t['searches']} searches, but only {t['pages']} page{'' if t['pages'] == 1 else 's'} read. Before you search more or answer, "
+                    "open the most important results and read what they say themselves.]")
     return ""
 
 
