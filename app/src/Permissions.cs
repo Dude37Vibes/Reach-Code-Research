@@ -195,6 +195,7 @@ namespace ReachCode
         public string DefaultMode = "ask";
         public List<string> Allow = new List<string>(), AskRules = new List<string>(), Deny = new List<string>(), AdditionalDirectories = new List<string>();
         public string Server;
+        public bool SelfCheck = true;                                 // "selfCheck": false switches the automatic checks off
         public class Hook { public string Event, Matcher, Command, Source; }
         public List<Hook> Hooks = new List<Hook>();                    // 2.1: none unless a settings file lists some
 
@@ -217,6 +218,7 @@ namespace ReachCode
                 if (d == null) continue;
                 s.DefaultMode = Json.Str(d, "defaultMode", s.DefaultMode);
                 s.Server = Json.Str(d, "server", s.Server);
+                s.SelfCheck = Json.Bool(d, "selfCheck", s.SelfCheck);
                 var perms = Json.Sub(d, "permissions") ?? d;
                 s.Allow.AddRange(Json.Arr(perms, "allow").Select(x => Convert.ToString(x)));
                 s.AskRules.AddRange(Json.Arr(perms, "ask").Select(x => Convert.ToString(x)));

@@ -413,10 +413,11 @@ namespace ReachCode
         // ---------------- commands ----------------
         public static ProcessStartInfo Ps(string command, string cwd)
         {
-            // Everything (output, errors, warnings) comes back as plain text lines, and the exit code is kept.
+            // Everything (output, errors, warnings) comes back as plain text lines, and the exit code is kept. What a program
+            // writes to its error stream is ordinary text (test runners and compilers do that when all is well): only its exit code says it failed.
             var script = "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8;\n" +
                          "$global:__reachErr = $false\n" +
-                         "& {\n" + command + "\n} *>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $global:__reachErr = $true }; $_ } | Out-String -Stream -Width 220\n" +
+                         "& {\n" + command + "\n} *>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { if ($_.FullyQualifiedErrorId -like 'NativeCommandError*') { $_ = $_.Exception.Message } else { $global:__reachErr = $true } }; $_ } | Out-String -Stream -Width 220\n" +
                          "if ($LASTEXITCODE) { exit $LASTEXITCODE }; if ($global:__reachErr) { exit 1 }; exit 0\n";
             var enc = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
             var psi = new ProcessStartInfo("powershell.exe", "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + enc);

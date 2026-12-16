@@ -21,6 +21,7 @@ namespace ReachCode
             public int Turn;
             public bool InstructionsGiven;
             public Checkpoints Cp;
+            public readonly SelfCheck Check = new SelfCheck();
             public List<string> Allow = new List<string>();                 // "always allow" in this chat (read-only commands)
             public List<Dictionary<string, object>> Changes = new List<Dictionary<string, object>>();
             public List<object> Todos = new List<object>();
@@ -348,7 +349,13 @@ namespace ReachCode
             if (name == "todo_write")
             {
                 chat.Todos = Json.Arr(args, "todos");
-                return ToolResult.Ok("Task list updated (" + chat.Todos.Count + " items). The user sees it above the chat.");
+                var todo = ToolResult.Ok("Task list updated (" + chat.Todos.Count + " items). The user sees it above the chat.");
+                if (project != null && Directory.Exists(project) && Settings.Load(project).SelfCheck)
+                {
+                    var still = chat.Check.Done(chat.Todos, project);
+                    if (still != null) todo.Text += "\n\n" + still;
+                }
+                return todo;
             }
             var tool = name;
             var settings = Settings.Load(project);
@@ -402,6 +409,7 @@ namespace ReachCode
                     if (last != null) last["diff"] = Json.D("old", Text.Cap(Json.Str(r.Display, "old", ""), 40000), "new", Text.Cap(Json.Str(r.Display, "new", ""), 40000));
                 }
             }
+            if (settings.SelfCheck) chat.Check.After(tool, args, project, r);
             PostHooks(chat, settings, tool, args, project, r);
             if (!chat.InstructionsGiven)
             {

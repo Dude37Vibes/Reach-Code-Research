@@ -24,6 +24,7 @@ Each release also has `manifest.json`, which lists the size and SHA-256 of both 
   - **Open sources, no key needed:** papers and books (Crossref, DOAJ), the Library of Congress, the saved copies of a page or a whole site (Internet Archive, Common Crawl), and free CC0 textures, 3D models and skies from Poly Haven.
   - **Search by meaning (optional):** an admin can switch it on on the Account page (one 146 MB download). Memory, notebooks, earlier chats and project files are then also found when they use other words than your question. It runs on the processor and uses no graphics memory.
 - **Coding**: install the Reach App on the computer you work on, point it at the server, choose a project folder, and Reach works in it: reading, editing, running commands and tests, with your approval as you choose (ask every time, accept edits, auto, or plan first).
+  - **Checks its own work:** a syntax error is pointed out right after the edit that made it, and Reach is told to run your project's tests or build, and to have a larger change reviewed by a helper, before it calls the work done. `"selfCheck": false` in a settings file (`.reach\settings.json` in the project) switches this off.
 
 ## What Reach is not
 
