@@ -208,6 +208,7 @@ namespace ReachCode
             try
             {
                 var rel = ReachShared.Release.Latest();
+                try { Addons.FromRelease(rel, Version, UpdateMode == "auto"); } catch (Exception e) { Log.W("add-ons: " + e.Message); }
                 if (rel.App == null || ReachShared.Release.CompareVersions(rel.Version, Version) <= 0) { if (updState != "") SetUpd(""); return; }
                 updVersion = rel.Version;
                 if (!Installed) { SetUpd("available"); return; }   // portable copies are updated by hand

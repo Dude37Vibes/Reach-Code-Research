@@ -5,6 +5,7 @@
 # Output (dist\):
 #   Reach-Server-Setup-<version>.exe   for the PC that runs the model and the agent
 #   Reach-App-Setup-<version>.exe      the desktop app, for the computer you work on
+#   Reach-Addon-<id>-<version>.zip     each optional add-on in addons\
 #   manifest.json                      version, size and SHA-256 of each; the updaters check downloads against it
 param([string]$Version = '')
 $ErrorActionPreference = 'Stop'
@@ -44,6 +45,7 @@ $appSources = Get-ChildItem "$src\*.cs" | ForEach-Object { if ($_.Name -eq 'App.
 $appExe = Join-Path $dist "Reach-App-Setup-$Version.exe"
 & $csc /nologo /target:winexe /optimize+ /platform:anycpu "/out:$appExe" "/win32icon:$brand\reach.ico" `
     "/r:$fw\System.Web.Extensions.dll" "/r:$fw\System.Security.dll" "/r:$fw\System.Windows.Forms.dll" "/r:$fw\System.Drawing.dll" `
+    "/r:$fw\System.IO.Compression.dll" "/r:$fw\System.IO.Compression.FileSystem.dll" `
     /r:System.dll /r:System.Core.dll "/r:$wv2\Microsoft.Web.WebView2.Core.dll" "/r:$wv2\Microsoft.Web.WebView2.WinForms.dll" `
     "/resource:$src\tools.json,tools.json" "/resource:$src\ui\local.html,ui.local.html" `
     "/resource:$wv2\Microsoft.Web.WebView2.Core.dll,wv2.Microsoft.Web.WebView2.Core.dll" `
@@ -78,12 +80,24 @@ $serverExe = Join-Path $dist "Reach-Server-Setup-$Version.exe"
     $setup $shared
 if ($LASTEXITCODE -ne 0) { throw 'Reach Server Setup did not build.' }
 
+# ---------------------------------------------------------------- optional add-ons: one flat zip each
+$addons = foreach ($d in Get-ChildItem (Join-Path $root 'addons') -Directory) {
+    $info = [IO.File]::ReadAllText((Join-Path $d.FullName 'addon.json')) | ConvertFrom-Json
+    $name = "Reach-Addon-$($info.id)-$Version.zip"
+    $az = [IO.Compression.ZipFile]::Open((Join-Path $dist $name), 'Create')
+    try { Get-ChildItem $d.FullName -File | ForEach-Object { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($az, $_.FullName, $_.Name, 'Optimal') } }
+    finally { $az.Dispose() }
+    $i = Get-Item (Join-Path $dist $name)
+    [ordered]@{ id = $info.id; name = $info.name; part = $info.part; description = $info.description; needs = $info.needs
+                file = $name; size = $i.Length; sha256 = (Get-FileHash $i.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+}
+
 # ---------------------------------------------------------------- manifest.json
 $files = foreach ($p in @(@{ f = $serverExe; part = 'server' }, @{ f = $appExe; part = 'app' })) {
     $i = Get-Item $p.f
     [ordered]@{ name = $i.Name; part = $p.part; size = $i.Length; sha256 = (Get-FileHash $i.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
 }
-$manifest = [ordered]@{ version = $Version; repository = 'Dude37Vibes/Reach-Code-Research'; files = @($files) }
+$manifest = [ordered]@{ version = $Version; repository = 'Dude37Vibes/Reach-Code-Research'; files = @($files); addons = @($addons) }
 [IO.File]::WriteAllText((Join-Path $dist 'manifest.json'), ($manifest | ConvertTo-Json -Depth 4), $utf8)
 Remove-Item $obj -Recurse -Force
 Get-ChildItem $dist | ForEach-Object { "{0,-34} {1,10:N0} bytes" -f $_.Name, $_.Length }

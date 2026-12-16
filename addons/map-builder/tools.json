@@ -1,0 +1,27 @@
+[
+  {
+    "name": "map_start",
+    "description": "CS2 map builder: opens Blender on the user's PC linked to Reach, or finds the one already open, and says what is in the map. Use this first. The user watches the building in that window.",
+    "inputSchema": {"type": "object", "properties": {"file": {"type": "string", "description": "Optional .blend file in the project folder to open."}}}
+  },
+  {
+    "name": "map_run",
+    "description": "CS2 map builder: does one building step in Blender. code is Python with these functions ready (1 unit = 1 Hammer unit; z is up; a player is 72 tall, doors about 64 wide and 112 high, rooms at least 160 high, a small room about 768 x 768):\nroom(name, at, size, thick=16, doors=[(side, along, width, height)], ceiling=True): at = middle of the floor's top, size = inside (x,y,z), side = 'n' +y, 's' -y, 'e' +x, 'w' -x, along = offset from that wall's middle\nwall(name, (x1,y1), (x2,y2), height, thick=16, z=0, openings=[(along, width, bottom, top)]): along from the start\nbox(name, at, size, mat='concrete'): at = middle of its bottom; mat: concrete, light, dark, grid\nmaterial(name, vmat, color): a new material for a CS2 .vmat path, color 0..1\nspawns(team, at, count=5, yaw=0, gap=64), spawn(team, at, yaw): team 't' or 'ct', at on the floor, yaw 0 = +x, 90 = +y; at least 5 each, clear of walls\nzone(kind, at, size): kind buy_t, buy_ct, bomb_a or bomb_b; at least 128 high\nlight(at, lumens=1500, reach=1024): a lamp; a room with a ceiling needs some\nclear(): removes the whole map\nbpy is there too, but a step that uses more than these functions always asks the user. Work in small steps and look with map_view after each.",
+    "inputSchema": {"type": "object", "required": ["code"], "properties": {"code": {"type": "string"}, "title": {"type": "string", "description": "What this step does, a few words; shown to the user."}}}
+  },
+  {
+    "name": "map_view",
+    "description": "CS2 map builder: a picture of Blender's 3D view. from: iso (from above at an angle, ceilings hidden), top, t or ct (from that team's first spawn at eye height), current.",
+    "inputSchema": {"type": "object", "properties": {"from": {"type": "string", "enum": ["iso", "top", "t", "ct", "current"]}}}
+  },
+  {
+    "name": "map_export",
+    "description": "CS2 map builder: writes the map in Blender as a CS2 map file into one of the user's Workshop Tools addons, and saves the Blender file in the project folder. Adds a sun and sky. An older map file with that name is backed up first. Only when the user says the map is ready.",
+    "inputSchema": {"type": "object", "required": ["addon", "map"], "properties": {"addon": {"type": "string", "description": "The addon's folder name. The user makes the addon in the Workshop Tools first; leave it empty to list them."}, "map": {"type": "string", "description": "Map name: small letters, numbers and _ only."}}}
+  },
+  {
+    "name": "map_compile",
+    "description": "CS2 map builder: compiles an exported map with the CS2 Workshop Tools, so it can be played with 'map <name>' in the CS2 console. Takes from seconds to many minutes. lighting false skips the light bake: fast, for checking shapes only.",
+    "inputSchema": {"type": "object", "required": ["addon", "map"], "properties": {"addon": {"type": "string"}, "map": {"type": "string"}, "lighting": {"type": "boolean"}}}
+  }
+]

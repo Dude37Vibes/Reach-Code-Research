@@ -58,6 +58,17 @@ Built from the `python:3.13-slim` Docker Official Image ([docker-library/python]
 |---|---|---|---|
 | Microsoft Edge WebView2 SDK 1.0.4370.26 (Microsoft.Web.WebView2.Core.dll, .WinForms.dll and WebView2Loader.dll, embedded in the app) | Microsoft Corporation | [nuget.org/packages/Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2) ([WebView2](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)) | BSD-3-Clause style; full text in [app/lib/webview2-1.0.4370.26/LICENSE.txt](app/lib/webview2-1.0.4370.26/LICENSE.txt), notices in [NOTICE.txt](app/lib/webview2-1.0.4370.26/NOTICE.txt) |
 
+## The CS2 map builder add-on
+
+The add-on is Reach's own code; nothing below is included. The layout of the map file was learned from the first two projects and their test files; Blender and the CS2 Workshop Tools are programs you install yourself.
+
+| What | By | Link | Licence |
+|---|---|---|---|
+| Valve Resource Format (map and mesh layout) | Valve Resource Format contributors | [github.com/ValveResourceFormat/ValveResourceFormat](https://github.com/ValveResourceFormat/ValveResourceFormat) | MIT |
+| Datamodel.NET (the DMX text format) | Tom Edwards, Valve Resource Format contributors | [github.com/ValveResourceFormat/Datamodel.NET](https://github.com/ValveResourceFormat/Datamodel.NET) | MIT |
+| Blender | Blender Foundation and contributors | [blender.org](https://www.blender.org) | GPL-3.0-or-later |
+| Counter-Strike 2 and its Workshop Tools | Valve Corporation | [store.steampowered.com/app/730](https://store.steampowered.com/app/730/CounterStrike_2/) | Steam Subscriber Agreement |
+
 ## Reach itself
 
 - Reach logo: original artwork for this project ([brand/](brand/)), MIT.

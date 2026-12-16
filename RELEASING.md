@@ -1,6 +1,6 @@
 # Releasing Reach
 
-Each release is one GitHub release in this repository with exactly three files: `Reach-Server-Setup-x.y.z.exe`, `Reach-App-Setup-x.y.z.exe` and `manifest.json`. Installed copies update from the latest release, so publish only what has passed this list.
+Each release is one GitHub release in this repository with exactly the files `build.ps1` puts in `dist\`: `Reach-Server-Setup-x.y.z.exe`, `Reach-App-Setup-x.y.z.exe`, one `Reach-Addon-<id>-x.y.z.zip` per folder in `addons\`, and `manifest.json`. Installed copies update from the latest release, so publish only what has passed this list.
 
 ## Checklist
 
@@ -12,5 +12,5 @@ Each release is one GitHub release in this repository with exactly three files: 
 5. **Update path.** With the previous version installed on a test PC, publish nothing yet: run the new server installer with `/update` and check that the Account page shows the new version and "installed", and that a deliberately broken version goes back to the previous one.
 6. **Reach App.** Install `Reach-App-Setup-x.y.z.exe` on a test account, sign in to the test server, choose a project folder, ask for a small edit, and undo it.
 7. **Scan the tree** before pushing: no keys, passwords, personal names, real network addresses or machine names, and no files that aren't meant to be public (`git ls-files` and a search of the text).
-8. **Tag and publish.** Commit, tag `vx.y.z`, push, and create the release with the three files from `dist\`. The release notes say which file is which: the server installer for the PC that runs the model, the app for the computers you code on.
+8. **Tag and publish.** Commit, tag `vx.y.z`, push, and create the release with the files from `dist\`. The release notes say which file is which: the server installer for the PC that runs the model, the app for the computers you code on.
 9. **After publishing.** Download `manifest.json` from the release and check that its SHA-256 values match the uploaded files (`Get-FileHash`).

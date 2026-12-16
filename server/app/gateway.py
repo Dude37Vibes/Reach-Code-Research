@@ -1572,6 +1572,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 elif f.get("do") == "install":
                     updater.STATE["approved"] = True
                 msg = "Update settings saved."
+            elif f.get("action") == "addons" and admin:
+                updater.addons_answered()
+                msg = "Saved."
             elif f.get("action") == "add" and admin:
                 name = f.get("name", "").strip()
                 if not re.fullmatch(r"[A-Za-z0-9._-]{2,32}", name):

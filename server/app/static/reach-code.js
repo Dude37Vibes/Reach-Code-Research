@@ -138,15 +138,44 @@
   sel.addEventListener('change', async () => { state = await call('/rc/mode', { chat: chatId(), mode: sel.value }); render(); });
 
   // the Reach App's own updates (it checks this project's GitHub releases; the server's updates are on the account page)
+  // optional add-ons of this version: offered once in a card; a "no" lasts until the next version; later from the Reach App button
+  async function addons(body) {
+    const r = await call('/rc/addons', body || {}).catch(() => null);   // an app from before add-ons answers with an error
+    return (r && r.addons) || [];
+  }
+  const kb = (n) => (n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB');
+  // the programs an installed add-on needs; Reach looks for them, the user installs them
+  const needs = (a) => (!(a.requires || []).length ? '' : `<p>${a.requires.every((r) => r.found) ? 'Everything it needs is on this PC:' : 'Before it works, install what isn’t found yet. Reach doesn’t install these for you:'}</p>`
+    + a.requires.map((r) => `<p>${r.found ? '✓' : '✗'} <b>${esc(r.name)}</b>: ${r.found ? 'found' : 'not found'}${r.note ? ` (${esc(r.note)})` : ''}<br>${esc(r.why)}${r.found && !r.note ? '' : ' ' + esc(r.get)}</p>`).join('')
+    + '<p><button data-x="look">Check again</button></p>');
+  async function offerAddons() {
+    const a = (await addons()).find((x) => x.offer);
+    if (!a || document.querySelector('#rc-info .rc-card.info')) return;
+    info('Optional add-on: ' + a.name, `<p>${esc(a.description)}</p><p class="why">Needs: ${esc(a.needs)}</p>
+      <div class="btns"><button class="yes" data-o="install">Install (${kb(a.size)})</button><button class="no" data-o="no">No thanks</button></div>
+      <p class="why">You can install it later with the Reach App button at the top of the chat.</p>`);
+    const card = infoHost.querySelector('.rc-card.info');
+    const answer = async (what) => { card.remove(); placeInfo(); await addons({ id: a.id, do: what }); if (what === 'install') appUpdates(); };
+    card.querySelectorAll('[data-o]').forEach((b) => { b.onclick = () => answer(b.dataset.o); });
+    card.querySelector('.x').onclick = () => answer('no');
+  }
+  setTimeout(offerAddons, 20000);   // after the app's first look at the latest release
+  setInterval(offerAddons, 600000);
   async function appUpdates(body) {
     const u = await call('/rc/update', body || {});
+    const extra = await addons();
     const said = { '': 'up to date', available: `version ${u.offered} is available (this copy isn't installed, so update it by hand)`,
       downloading: `downloading version ${u.offered}`, ready: `version ${u.offered} is ready` + (u.mode === 'ask' ? '' : ' and installs when nothing is running'),
       installing: `installing version ${u.offered}`, failed: 'the last check failed: ' + (u.error || '') }[u.state || ''] || u.state;
     pop.hidden = false; open = 'app';
     pop.innerHTML = `<h4>Reach App ${esc(u.version)}</h4><p>Updates: ${esc(said)}</p>
       <label>Update automatically <select data-u="mode"><option value="auto">yes</option><option value="ask">ask me first</option><option value="off">off</option></select></label>
-      <p><button data-u="check">Check now</button> ${u.state === 'ready' && u.mode === 'ask' ? '<button data-u="install">Install now</button>' : ''} <button data-u="close">Close</button></p>`;
+      <p><button data-u="check">Check now</button> ${u.state === 'ready' && u.mode === 'ask' ? '<button data-u="install">Install now</button>' : ''} <button data-u="close">Close</button></p>` + (extra.length ? '<h4>Add-ons</h4>' : '') + extra.map((a) => `<div class="rc-addon"><b>${esc(a.name)}</b>: ${
+        a.working ? 'installing…' : a.installed ? (a.active ? 'installed' : 'installed; quit Reach App (right-click its icon by the clock) and open it again to use it') : 'not installed'}
+      ${a.description ? `<p>${esc(a.description)} ${esc(a.needs)}</p>` : ''}${a.error ? `<p>Failed: ${esc(a.error)}</p>` : ''}${needs(a)}
+      ${a.working ? '' : (!a.installed || a.update ? `<button data-x="install" data-id="${esc(a.id)}">${a.installed ? 'Update' : 'Install'} (${kb(a.size)})</button> ` : '') + (a.installed ? `<button data-x="remove" data-id="${esc(a.id)}">Remove</button>` : '')}</div>`).join('');
+    pop.querySelectorAll('button[data-x]').forEach((b) => b.onclick = async () => { if (b.dataset.x !== 'look') await addons({ id: b.dataset.id, do: b.dataset.x }); appUpdates(); });
+    if (extra.some((a) => a.working)) setTimeout(() => { if (open === 'app') appUpdates(); }, 2000);
     pop.querySelector('select').value = u.mode;
     pop.querySelector('select').onchange = (e) => appUpdates({ mode: e.target.value });
     pop.querySelectorAll('button[data-u]').forEach((b) => b.onclick = () => {

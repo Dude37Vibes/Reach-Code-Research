@@ -26,6 +26,9 @@ namespace ReachCode
         public static readonly HashSet<string> ComputerTools = new HashSet<string> {
             "computer_screenshot", "computer_click", "computer_type", "computer_key", "computer_scroll" };
 
+        // The map builder's tools that start a program, run Python in Blender or write files (map_view only looks).
+        public static readonly HashSet<string> MapTools = new HashSet<string> { "map_start", "map_run", "map_export", "map_compile" };
+
         // Read-only commands that never need approval.
         static readonly Regex SafeCommand = new Regex(
             @"^\s*(git\s+(status|log|diff|show|branch|remote\s+-v|rev-parse|ls-files|blame)\b[^;&|>]*|" +
@@ -105,7 +108,7 @@ namespace ReachCode
         {
             if (string.IsNullOrEmpty(path)) return false;
             var full = Path.GetFullPath(path);
-            foreach (var p in new[] { Paths.Roaming, Paths.Install, Path.Combine(Paths.Local, "sessions") })
+            foreach (var p in new[] { Paths.Roaming, Paths.Install, Path.Combine(Paths.Local, "sessions"), Addons.Root })
                 if (full.StartsWith(Path.GetFullPath(p).TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase) ||
                     full.Equals(Path.GetFullPath(p), StringComparison.OrdinalIgnoreCase)) return true;
             return full.EndsWith("\\.reach\\settings.json", StringComparison.OrdinalIgnoreCase);
@@ -126,6 +129,7 @@ namespace ReachCode
                 foreach (var r in settings.AskRules) if (RuleMatches(r, tool, spec)) return new Decision(Verdict.Ask, "The rule " + r + " says to ask.");
             foreach (var r in settings.Allow.Concat(sessionAllow)) if (RuleMatches(r, tool, spec)) return new Decision(Verdict.Allow, null);
 
+            if (MapTools.Contains(tool)) return new Decision(Verdict.Ask, null);
             // tools of MCP servers on this PC can do anything their program does: treat them like commands
             if (tool.StartsWith("mcp__"))
             {

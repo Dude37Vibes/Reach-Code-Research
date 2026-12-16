@@ -1,0 +1,30 @@
+{
+  "id": "map-builder",
+  "name": "CS2 map builder",
+  "part": "app",
+  "description": "UNTESTED: not yet tried with Blender or Counter-Strike 2 themselves; a later release will confirm it works or fix it. Builds Counter-Strike 2 maps with you: Reach works in Blender while you watch, then writes the map file and compiles it.",
+  "needs": "Blender 4.5 LTS, Counter-Strike 2 and its Workshop Tools, on the PC with the Reach App. All are free; you install them yourself from Steam, and Reach shows what is still missing.",
+  "requires": [
+    {
+      "id": "blender",
+      "name": "Blender 4.5 LTS",
+      "why": "Reach builds the map in it while you watch.",
+      "get": "In Steam, install Blender. Then right-click it > Properties > Game Versions & Betas and choose \"v4.5 Stable - LTS\" (Steam gives you 5.x otherwise).",
+      "detect": {"steam": ["Blender/blender.exe"], "programs": ["Blender Foundation/*/blender.exe"], "from": "4.2", "below": "5.0"}
+    },
+    {
+      "id": "cs2",
+      "name": "Counter-Strike 2",
+      "why": "The map is made for it, and you play it there.",
+      "get": "Install it from Steam: about 85 GB, on any drive.",
+      "detect": {"steam": ["Counter-Strike Global Offensive/game/bin/win64/cs2.exe"]}
+    },
+    {
+      "id": "cs2-tools",
+      "name": "CS2 Workshop Tools",
+      "why": "They turn the map file into a map the game can load.",
+      "get": "In Steam, right-click Counter-Strike 2 > Properties > DLC and tick the Workshop Tools.",
+      "detect": {"steam": ["Counter-Strike Global Offensive/game/bin/win64/resourcecompiler.exe"]}
+    }
+  ]
+}

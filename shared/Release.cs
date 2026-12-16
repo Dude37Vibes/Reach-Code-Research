@@ -28,7 +28,9 @@ namespace ReachShared
         }
 
         public class Asset { public string Name, Url; public long Size; public string Sha256; }
-        public class Info { public string Version, Tag, Notes; public Asset Server, App; public Dictionary<string, object> Manifest; }
+        /// <summary>An optional add-on of a release: a zip for one part of Reach ("app" or "server").</summary>
+        public class Addon { public string Id, Name, Description, Needs, Part; public Asset File; }
+        public class Info { public string Version, Tag, Notes; public Asset Server, App; public List<Addon> Addons = new List<Addon>(); public Dictionary<string, object> Manifest; }
 
         /// <summary>An address outside Reach's list. Trying again can't help, so it isn't retried.</summary>
         public class RefusedHostException : Exception
@@ -115,7 +117,23 @@ namespace ReachShared
                 var asset = new Asset { Name = name, Url = urls[name], Size = Convert.ToInt64(f["size"]), Sha256 = ((string)f["sha256"]).ToLowerInvariant() };
                 if ((f["part"] as string) == "server") info.Server = asset; else if ((f["part"] as string) == "app") info.App = asset;
             }
+            // add-ons came later than the first releases; a fault in their list must never stop the update itself
+            try { ReadAddons(info, urls); } catch { info.Addons.Clear(); }
             return info;
+        }
+
+        public static void ReadAddons(Info info, Dictionary<string, string> urls)
+        {
+            object list;
+            if (!info.Manifest.TryGetValue("addons", out list)) return;
+            foreach (Dictionary<string, object> a in (System.Collections.ArrayList)list)
+            {
+                var file = a["file"] as string;
+                if (file == null || !urls.ContainsKey(file)) continue;
+                info.Addons.Add(new Addon { Id = a["id"] as string, Name = a["name"] as string, Part = a["part"] as string,
+                    Description = a["description"] as string, Needs = a["needs"] as string,
+                    File = new Asset { Name = file, Url = urls[file], Size = Convert.ToInt64(a["size"]), Sha256 = ((string)a["sha256"]).ToLowerInvariant() } });
+            }
         }
 
         public static string[] GitHub { get { return GitHubHosts; } }

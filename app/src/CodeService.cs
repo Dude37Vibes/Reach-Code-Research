@@ -156,6 +156,16 @@ namespace ReachCode
                         return Response.JsonOf(Json.D("version", App.Version, "mode", App.UpdateMode, "state", App.UpdateState,
                                                       "offered", App.UpdateVersion, "error", App.UpdateError));
                     }
+                case "/rc/addons":
+                    {
+                        // optional add-ons: the list, and the user's click on install, no thanks or remove
+                        var id = Json.Str(b, "id", "");
+                        var act = Json.Str(b, "do");
+                        if (act == "install") Addons.InstallInBackground(id);
+                        else if (act == "no") Addons.Decline(id, App.Version);
+                        else if (act == "remove") Addons.Remove(id, App.Version);
+                        return Response.JsonOf(Json.D("addons", Addons.Rows(App.Version)));
+                    }
                 case "/rc/mode":
                     {
                         var m = Json.Str(b, "mode", "ask");
@@ -318,6 +328,7 @@ namespace ReachCode
                     "edits", Json.D("type", "array", "items", Json.D("type", "object", "required", new[] { "old_text", "new_text" }, "properties", Json.D(
                         "old_text", Json.D("type", "string"), "new_text", Json.D("type", "string"), "replace_all", Json.D("type", "boolean"))))))));
             list.Add(TaskToolSpec());                                   // 2.1: the helper agent, last so the earlier tools keep their place
+            list.AddRange(Addons.ToolSpecs());                          // installed add-ons, after Reach's own
             toolList = list;
             return list;
         }
@@ -340,7 +351,9 @@ namespace ReachCode
             var command = tool == "run_command" ? Json.Str(args, "command", "") : null;
             if (tool == "run_command" && d.V == Verdict.Allow && Permissions.IsRisky(command) && !Permissions.IsSafe(command))
                 d = new Decision(Verdict.Ask, "This command could delete, overwrite, send or change something important, so it always asks.");
-            if (chat.Mode == "plan" && d.V == Verdict.Ask && (tool == "run_command" || Permissions.EditTools.Contains(tool)))
+            if (tool == "map_run" && chat.Mode == "acceptEdits" && d.V == Verdict.Ask && MapBuilder.OnlySteps(Json.Str(args, "code", "")))
+                d = new Decision(Verdict.Allow, null);   // only the add-on's building functions: shown live and undone with Ctrl+Z
+            if (chat.Mode == "plan" && d.V == Verdict.Ask && (tool == "run_command" || Permissions.MapTools.Contains(tool) || Permissions.EditTools.Contains(tool)))
                 d = new Decision(Verdict.Deny, "Plan mode is on: only reading and read-only commands. Present your plan to the user; they switch the mode to Ask or Accept edits when they agree.");
             if (d.V == Verdict.Deny) return ToolResult.Err(d.Reason ?? "Not allowed.");
             if (d.V == Verdict.Ask)
@@ -371,6 +384,8 @@ namespace ReachCode
                 case "command_output": r = Tools.CommandOutput(args); break;
                 case "stop_command": r = Tools.StopCommand(args); break;
                 case "task": r = RunTask(chat, args, project, epoch); break;
+                case "map_start": case "map_run": case "map_view": case "map_export": case "map_compile":
+                    r = MapBuilder.Call(tool, args, project, () => Interlocked.Read(ref stopEpoch) != epoch); break;
                 default: return ToolResult.Err("Unknown tool: " + tool);
             }
             if (r.Display != null && Json.Str(r.Display, "kind") == "diff")
@@ -401,6 +416,8 @@ namespace ReachCode
                 p.Show = Json.D("kind", "command", "command", cmd, "cwd", Tools.Resolve(Json.Str(args, "cwd", "."), project), "reason", reason, "description", Json.Str(args, "description"));
                 p.CanAlways = Permissions.ReadOnlyCommand(cmd);
             }
+            else if (tool == "map_run")
+                p.Show = Json.D("kind", "command", "command", Json.Str(args, "code", ""), "cwd", "Blender (Python)", "reason", reason, "description", Json.Str(args, "title"));
             else if (tool == "write_file")
             {
                 string old = "";

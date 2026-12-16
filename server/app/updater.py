@@ -10,6 +10,10 @@ from that release is downloaded and checked against the size and SHA-256 in the 
 The installer swaps in the new version, restarts Reach, and goes back to the previous version if the new one doesn't
 start. Its result (update-result.json) is shown on the account page with the installed version.
 The mode is [updates] mode in server.ini, also set from the account page.
+
+A release can also list optional add-ons. Those of the running version are shown on the account page; a new one is
+pointed out once, and "OK, don't show again" lasts until the next version. Add-ons for the Reach App are installed there,
+on the PC they work on; the server doesn't install any.
 """
 import hashlib
 import json
@@ -26,7 +30,7 @@ REPO = "Dude37Vibes/Reach-Code-Research"
 HOSTS = {"api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
 CHECK_EVERY = 6 * 3600
 IDLE_SECONDS = 600
-STATE = {"checked": 0, "offered": None, "file": None, "error": None, "state": "", "approved": False}
+STATE = {"checked": 0, "offered": None, "file": None, "error": None, "state": "", "approved": False, "addons": []}
 LOCK = threading.Lock()
 
 
@@ -134,10 +138,45 @@ def latest():
         raise RuntimeError("the latest release has no manifest.json")
     with _get(urls["manifest.json"]) as r:
         man = json.loads(r.read(1 << 20))
+    STATE["addons"] = read_addons(man, urls)
     for f in man.get("files", []):
         if f.get("part") == "server" and f.get("name") == os.path.basename(f.get("name") or "") and f.get("name") in urls:
             return man["version"], {"url": urls[f["name"]], "size": int(f["size"]), "sha256": f["sha256"].lower(), "name": f["name"]}
     raise RuntimeError("the latest release has no server installer")
+
+
+def read_addons(man, urls):
+    """The release's add-ons. They came later than the first releases; a fault in the list never stops an update."""
+    try:
+        return [{"version": str(man["version"]), **{k: str(a.get(k) or "") for k in ("id", "name", "part", "description", "needs")}}
+                for a in man.get("addons") or [] if a.get("id") and a.get("file") in urls]
+    except Exception:   # noqa: BLE001
+        return []
+
+
+def _seen_path():
+    return os.path.join(paths.DATA, "addons-seen.json")
+
+
+def _seen():
+    try:
+        with open(_seen_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def addons():
+    """The running version's add-ons; "new" ones haven't been answered in this version."""
+    v, seen = installed_version(), _seen()
+    return [{**a, "new": seen.get(a["id"]) != v} for a in STATE["addons"] if a["version"] == v]
+
+
+def addons_answered():
+    v = installed_version()
+    with open(_seen_path(), "w", encoding="utf-8") as f:
+        json.dump({**_seen(), **{a["id"]: v for a in addons()}}, f)
 
 
 def _download(asset):
@@ -246,6 +285,14 @@ def page_html(esc, admin):
                    f'<label>Install updates <select name="mode">{sel}</select></label> '
                    '<button name="do" value="save">Save</button> <button name="do" value="check">Check now</button>'
                    + (' <button name="do" value="install">Install now</button>' if st == "ready" else "") + "</form>")
+    extra = addons()
+    if extra:
+        out.append("<h2 id=\"addons\">Add-ons</h2>")
+        for a in extra:
+            where = "Install it in the Reach App: click Reach App at the top of a chat." if a["part"] == "app" else ""
+            out.append(f"<p>{'New: ' if a['new'] else ''}<b>{esc(a['name'])}</b> (optional). {esc(a['description'])} Needs {esc(a['needs'])} {where}</p>")
+        if admin and any(a["new"] for a in extra):
+            out.append('<form method="post"><input type="hidden" name="action" value="addons"><button>OK, don\'t show as new again</button></form>')
     return "".join(out)
 
 
