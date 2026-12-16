@@ -227,6 +227,15 @@ namespace ReachCode
                 lock (text) log = text.ToString();
                 var logFile = Path.Combine(Paths.Dir(Path.Combine(Paths.Local, "maps")), map + "-compile.log");
                 try { File.WriteAllText(logFile, "resourcecompiler.exe " + args + "\n" + log); } catch { }
+                if (light && log.IndexOf("ray tracing not supported", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    var keep = Path.Combine(Paths.Local, "maps", map + "-compile-lighting.log");
+                    try { File.Copy(logFile, keep, true); } catch { }
+                    var plain = new Dictionary<string, object>(a); plain["lighting"] = false;
+                    var second = Compile(plain, stopped);
+                    return new ToolResult { IsError = second.IsError, Text = "The lighting could not be baked: CS2's tool needs a graphics card with ray tracing, and it says this PC's card or driver can't do that. " +
+                        "Trying again here won't help. A PC with such a card and the Workshop Tools can bake it from the same .vmap file. Log: " + keep + "\nReach compiled the map without baked lighting instead:\n" + second.Text };
+                }
                 bool made = File.Exists(vpk) && File.GetLastWriteTimeUtc(vpk) >= began;
                 bool good = p.ExitCode == 0 && made;
                 var lines = log.Split('\n').Where(x => x.Trim().Length > 0).ToList();
