@@ -6,8 +6,8 @@ seen in search results. While an answer to a web question goes out, every link i
   only seen in results         "not opened" is added to the link
   seen nowhere                 "unchecked address" is added
 Percentages and amounts of money that stand in nothing the model was given are listed under the answer.
-A claim of high confidence that the opened pages don't carry is left out, and one counted line goes under the answer.
-Only the links and the claims about itself are touched, never what the answer says about its subject.
+A line that only claims high confidence, without opened pages to carry it, is left out, and one counted line goes under the answer.
+Nothing else in the answer is changed.
 """
 import json
 import os
@@ -20,6 +20,13 @@ URL = r"https?://[^\s)\]>\"'`|]+"
 PIECES = re.compile(r"(?P<code>`[^`\n]*`)|(?P<link>!?\[(?P<text>[^\]\n]*)\]\((?P<to>https?://(?:[^\s()]|\([^\s()]*\))+)(?P<title>\s+\"[^\"\n]*\")?\))"
                     r"|(?P<auto><(?P<autourl>" + URL + r")>)|(?P<bare>" + URL + ")", re.I)
 OPEN_LINK = re.compile(r"!?\[[^\]\n]*$|\[[^\]\n]*\]\([^)\n]*$|<?https?://\S*$|`[^`\n]*$", re.I)
+
+
+def _open(s):
+    """True when the text ends inside a link, an address or a code span."""
+    return bool(OPEN_LINK.search(re.sub(r"`[^`\n]*`", "", s)))
+
+
 END = re.compile(r"\n|(?<=[.!?])[)\"'*_]*[ \t]+")
 _N = r"\d[\d,]*(?:\.\d+)?"
 FIGURE = re.compile(rf"(?<![\w.])(?:(?P<a>{_N})\s?%?\s?(?:-|–|—|to|and)\s?)?(?P<b>{_N})\s?%|[$€£]\s?(?P<m>{_N})(?:\s?(?:-|–|—|to)\s?[$€£]?(?P<n>{_N}))?")
@@ -27,14 +34,10 @@ LABELS = {"seen": "not opened", "unknown": "unchecked address"}
 HAS_LABEL = re.compile(r"\s*(?:·\s*)?\(?(?:not opened|unchecked address)\)?\s*$")
 
 _SURE = r"(?:(?:very|quite|extremely|fairly) )?(?:high|strong)\b"
-CLAIM = re.compile(r"^\W*(?:(?:my|overall|general) )*(?:level of )?confidence(?: level)?\b\W{0,8}(?:(?:is|in [^.:|]{1,60} is|here is)\W+)?" + _SURE
-                   + r"|^\W*(?:(?:very|quite) )?high(?:ly)?[- ]confiden(?:ce|t)\b", re.I)
+# only a whole line that says nothing but this, such as "**Confidence: high**"
+CLAIM = re.compile(r"^\W*(?:(?:my|overall|general) )*(?:level of )?confidence(?: level)?\b\W{0,8}(?:is\W+)?" + _SURE + r"\W*$", re.I)
 HEADING = re.compile(r"^\s*(?:#+\s*|\*\*\s*)(?:overall )?confidence\b[^.|]{0,30}$", re.I)
-HIGH = re.compile(r"^\W*" + _SURE, re.I)
-SURE_THAT = re.compile(r"\bI(?:'m|’m| am) (?:(?:very|highly|quite|fully|completely) )?(?:confident|certain|sure) (?:that )?", re.I)
-WITH = re.compile(r",?\s*\bwith (?:(?:very|a) )?high (?:degree of )?confidence\b", re.I)
-OFFICIAL = re.compile(r",?\s*\b(?:all )?(?:based on|sourced from|taken from|drawn from|straight from|verified (?:against|on|with|from)|confirmed (?:by|on|against|from))"
-                      r" (?:(?:their|the|each|its|all|own|respective|site's) )*official\b[^.,:;()\n]{0,60}", re.I)
+HIGH = re.compile(r"^\W*" + _SURE + r"\W*$", re.I)
 FAILED = re.compile(r"\s*(?:error\b|failed\b|the address answered with http|too many redirects|the (?:quick search|user) )", re.I)
 WALL = re.compile(r"just a moment\.\.\.|enable javascript and cookies|verify(?:ing)? (?:that )?you are (?:a )?human|attention required! \| cloudflare"
                   r"|checking your browser|<title>access denied|you don't have permission to access|unusual traffic from your", re.I)
@@ -134,18 +137,9 @@ class Sources:
         tail = "" if m.group("auto") else url[len(url.rstrip(".,;:!?*_")):]
         return (m.group(0)[:len(m.group(0)) - len(tail)] if tail else m.group(0)) + f" ({label})" + tail
 
-    def _claims(self, s, after_heading):
-        weak = not self.count("read") or self.count("seen") or self.count("unknown")
-        if weak and (CLAIM.match(s) or after_heading and HIGH.match(s)):
-            return "See the line at the end for what was read.\n" if after_heading else "\n" if s.endswith("\n") else ""
-        t = OFFICIAL.sub("", s)
-        if t != s:
-            t = re.sub(r"^(\s*)[,:;]\s*", r"\1", t)
-        if weak:
-            t = WITH.sub("", SURE_THAT.sub("", t))
-        if t != s:
-            t = re.sub(r"^(\W*)([a-z])", lambda m: m.group(1) + m.group(2).upper(), t, count=1) if re.match(r"\W*[A-Z]", s) else t
-        return t
+    def _claim(self, line, after_heading):
+        """True for a whole line that only claims a confidence the opened pages don't carry."""
+        return (not self.count("read") or self.count("seen") or self.count("unknown")) and bool(CLAIM.match(line) or after_heading and HIGH.match(line))
 
     def text(self, s, state):
         out = []
@@ -158,19 +152,15 @@ class Sources:
                         if any(n and _plain(n) not in self.numbers for n in m.groups()):
                             self.figures.setdefault(re.sub(r"\s", "", m.group(0)), 1)
                 line = PIECES.sub(self._piece, line)
-                parts, at = [], 0
-                for m in END.finditer(line):
-                    if not OPEN_LINK.search(line[:m.end()].rstrip("\n ")) or m.group(0) == "\n":
-                        parts.append(line[at:m.end()])
-                        at = m.end()
-                parts.append(line[at:])
-                line = ""
-                for p in parts:
-                    if p.strip():
-                        line += self._claims(p, state.get("heading"))
-                        state["heading"] = bool(HEADING.match(p.strip()))
-                    else:
-                        line += p
+                # a table row, and a line still being written, are never taken for a claim
+                whole = not state.get("mid") and (line.endswith("\n") or not state.get("more"))
+                if whole and line.strip():
+                    if "|" not in line and self._claim(line, state.get("heading")):
+                        line = "See the line at the end for what was read.\n" if state.get("heading") else "\n" if line.endswith("\n") else ""
+                    state["heading"] = bool(HEADING.match(line.strip()))
+                elif line.strip():
+                    state["heading"] = False
+            state["mid"] = not line.endswith("\n") if line else state.get("mid")
             out.append(line)
         return "".join(out)
 
@@ -207,11 +197,12 @@ class Stream:
         cut = len(self.held) if final else 0
         if not final:
             for m in END.finditer(self.held):
-                if m.group(0) == "\n" or not OPEN_LINK.search(self.held[:m.end()].rstrip("\n ")):
+                if m.group(0) == "\n" or not _open(self.held[:m.end()].rstrip("\n ")):
                     cut = m.end()
             if not cut and len(self.held) > 3000:
                 cut = len(self.held)
         part, self.held = self.held[:cut], self.held[cut:]
+        self.state["more"] = not final
         return self.s.text(part, self.state) if part else ""
 
     @staticmethod

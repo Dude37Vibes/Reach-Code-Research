@@ -60,12 +60,13 @@ namespace ReachCode
             // a test copy (REACH_CODE_HOME) has its own lock, so it never hands off to, or blocks, the user's own copy
             var lockName = "ReachCode-" + Environment.UserName + (Paths.TestHome ? "-test-" + Paths.Home.ToLowerInvariant().GetHashCode().ToString("x8") : "");
             var mutex = new Mutex(true, lockName, out created);
-            var showFile = Path.Combine(Paths.Local, "show.txt");
+            var showFile = ShowFile;
             if (!created)
             {
                 try { File.WriteAllText(showFile, DateTime.Now.Ticks.ToString()); } catch { }   // the running copy brings its window forward
                 return 0;
             }
+            if (Asked(showFile) == "quit") try { File.Delete(showFile); } catch { }   // was meant for an earlier copy
             Log.W("Reach App " + Version + " starting" + (afterUpdate ? " (just updated)" : ""));
 
             var why = WebViewFiles.Prepare();
@@ -104,6 +105,7 @@ namespace ReachCode
             long shown = 0;
             timer.Tick += (s, e) =>
             {
+                if (Asked(showFile) == "quit") { Quit(); return; }
                 try { long t; if (File.Exists(showFile) && long.TryParse(File.ReadAllText(showFile), out t) && t != shown) { shown = t; ShowWindow(); } } catch { }
                 UpdateTick();
             };
@@ -190,7 +192,8 @@ namespace ReachCode
                 updChecking = true;
                 ThreadPool.QueueUserWorkItem(_ => { try { CheckForUpdate(); } finally { updChecking = false; } });
             }
-            if (updState == "ready" && !Code.Busy && (UpdateMode == "auto" || updApproved)) ApplyUpdate();
+            // never in the middle of a reply, also not between two of its tool calls; "Install now" only waits for the reply to end
+            if (updState == "ready" && (updApproved ? Code.IdleFor(TimeSpan.FromSeconds(15)) : UpdateMode == "auto" && Code.IdleFor(TimeSpan.FromMinutes(5)))) ApplyUpdate();
         }
 
         public static void CheckNow() { updLastCheck = DateTime.MinValue; }
@@ -224,18 +227,35 @@ namespace ReachCode
             catch (Exception e) { Log.W("update check: " + e.Message); SetUpd("failed", e.Message); }
         }
 
+        /// <summary>Puts the new program in place of the running one. It is copied beside it first, so a full disk or a locked
+        /// file leaves the old one as it was; after that only names change.</summary>
+        internal static void SwapExe(string exe, string newFile)
+        {
+            string old = exe + ".old", next = exe + ".new";
+            try
+            {
+                File.Copy(newFile, next, true);
+                if (File.Exists(old)) File.Delete(old);
+                File.Move(exe, old);   // Windows lets a running program be renamed, not overwritten
+                try { File.Move(next, exe); }
+                catch
+                {
+                    if (File.Exists(exe)) File.Delete(exe);
+                    File.Move(old, exe);
+                    throw;
+                }
+            }
+            catch { try { File.Delete(next); } catch { } throw; }
+        }
+
         static void ApplyUpdate()
         {
             var exe = Assembly.GetExecutingAssembly().Location;
-            var old = exe + ".old";
             try
             {
                 SetUpd("installing");
                 Log.W("installing update " + updVersion);
-                if (File.Exists(old)) File.Delete(old);
-                File.Move(exe, old);   // Windows lets a running program be renamed, not overwritten
-                try { File.Copy(updFile, exe); }
-                catch { File.Move(old, exe); throw; }
+                SwapExe(exe, updFile);
                 if (!Paths.TestHome) try { using (var k = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\ReachCode")) k.SetValue("DisplayVersion", updVersion); } catch { }
                 Process.Start(new ProcessStartInfo(exe, "--after-update " + Process.GetCurrentProcess().Id) { UseShellExecute = true });
                 Thread.Sleep(300);
@@ -313,21 +333,49 @@ namespace ReachCode
             st.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
         }
 
+        static string ShowFile { get { return Path.Combine(Paths.Local, "show.txt"); } }
+        static string Asked(string file) { try { return File.Exists(file) ? File.ReadAllText(file).Trim() : ""; } catch { return ""; } }
+
+        /// <summary>Ends the other copies of this app that run from its own program folder.</summary>
+        internal static void StopCopies(string folder)
+        {
+            int me = Process.GetCurrentProcess().Id;
+            foreach (var p in Process.GetProcesses())
+                try
+                {
+                    if (p.Id == me || !p.ProcessName.StartsWith("Reach", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!p.MainModule.FileName.StartsWith(folder.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) continue;
+                    // asked first, so it ends its commands itself; it alone is ended otherwise, never a program the user still has open in it
+                    File.WriteAllText(ShowFile, "quit");
+                    if (!p.WaitForExit(8000)) { p.Kill(); p.WaitForExit(5000); }
+                }
+                catch { }   // already gone, or not ours to look at
+            try { File.Delete(ShowFile); } catch { }
+        }
+
+        /// <summary>A running program can't delete its own file: a hidden command tries for half a minute after it exits.</summary>
+        internal static void RemoveLater(string folder)
+        {
+            Process.Start(new ProcessStartInfo("cmd.exe", "/d /c for /l %i in (1,1,30) do @if exist \"" + folder + "\" (ping -n 2 127.0.0.1 >nul & rmdir /s /q \"" + folder + "\")")
+                { CreateNoWindow = true, UseShellExecute = false, WorkingDirectory = Environment.SystemDirectory });
+        }
+
         static int Uninstall()
         {
             if (Paths.TestHome)   // a test uninstall removes only its own program folder, inside REACH_CODE_HOME
             {
                 if (!Paths.Install.StartsWith(Paths.Home + "\\", StringComparison.OrdinalIgnoreCase)) return 3;
-                Process.Start(new ProcessStartInfo("cmd.exe", "/c timeout /t 2 /nobreak >nul & rmdir /s /q \"" + Paths.Install + "\"") { CreateNoWindow = true, UseShellExecute = false });
+                StopCopies(Paths.Install);
+                RemoveLater(Paths.Install);
                 return 0;
             }
             if (MessageBox.Show("Remove Reach App from this PC?\n\nYour sessions stay saved in your Reach account.", "Reach App", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return 1;
             try { File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Reach App.lnk")); } catch { }
             try { Directory.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Reach App"), true); } catch { }
             try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\Windows\CurrentVersion\Uninstall\ReachCode", false); } catch { }
-            // the running exe can't delete itself: a short command finishes after it exits
-            Process.Start(new ProcessStartInfo("cmd.exe", "/c timeout /t 2 /nobreak >nul & rmdir /s /q \"" + Paths.Install + "\"") { CreateNoWindow = true, UseShellExecute = false });
+            StopCopies(Paths.Install);
             MessageBox.Show("Reach App was removed.", "Reach App");
+            RemoveLater(Paths.Install);   // last: this program has to be closed for its own file to go
             return 0;
         }
 

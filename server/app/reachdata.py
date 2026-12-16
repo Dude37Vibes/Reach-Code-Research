@@ -64,7 +64,10 @@ def mem_load(user):
     return m
 
 
-def mem_save(user, m):
+def mem_save(user, m, changed=False):
+    """changed: something chats were told before is gone or different, so their saved copy of it is made again."""
+    if changed:
+        m["rev"] = int(m.get("rev") or 0) + 1
     with _lock:
         _write(_mem_path(user), m)
 
@@ -103,7 +106,7 @@ def mem_update(user, mid, text, pending=False):
                 it["pending_text"] = text
             else:
                 it["text"], it["updated"] = text, now()
-            mem_save(user, m)
+            mem_save(user, m, changed=not pending)
             return it
     raise ValueError(f"No memory item {mid}.")
 
@@ -134,6 +137,7 @@ def mem_resolve(user, mid, keep):
             new = it.pop("pending_text")
             if keep:
                 it["text"], it["updated"] = new, now()
+                m["rev"] = int(m.get("rev") or 0) + 1
         else:
             raise ValueError("Nothing is waiting for that item.")
         mem_save(user, m)
@@ -147,19 +151,19 @@ def mem_delete(user, mid):
     m["items"] = [it for it in m["items"] if it["id"] != mid]
     if len(m["items"]) == before:
         raise ValueError(f"No memory item {mid}.")
-    mem_save(user, m)
+    mem_save(user, m, changed=True)
 
 
 def mem_set_enabled(user, on):
     m = mem_load(user)
     m["enabled"] = bool(on)
-    mem_save(user, m)
+    mem_save(user, m, changed=True)
 
 
 def mem_clear(user):
     m = mem_load(user)
     m["items"] = []
-    mem_save(user, m)
+    mem_save(user, m, changed=True)
 
 
 def mem_block(user):

@@ -283,6 +283,20 @@ def later(texts):
             _queue[t[:TEXT_MAX]] = 1
 
 
+def forget(texts):
+    """Drops what was kept of these texts (their notebook was deleted)."""
+    with _lock:
+        for t in texts:
+            _queue.pop(t[:TEXT_MAX], None)
+    if not os.path.exists(STORE):
+        return
+    con = _db()
+    con.execute("pragma secure_delete=on")
+    with con:
+        con.executemany("delete from v where k=?", [(_key(t[:TEXT_MAX]),) for t in texts])
+    con.close()
+
+
 def loop(idle, collect, log):
     """Background: reads waiting texts while nobody uses the model, gathers new ones every half hour, stops the small
     server when it isn't used."""

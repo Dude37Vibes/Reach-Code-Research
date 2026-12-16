@@ -9,7 +9,8 @@ Layout:  <data>\\notebook\\<user>\\<chat>\\
 Shared notebooks anyone can continue from live in <data>\\notebook\\_shared\\<id>\\.
 """
 import paths  # noqa: E402
-import json, os, re, shutil, sqlite3, threading, time
+import hashlib, json, os, re, shutil, sqlite3, threading, time
+import uuid
 
 ROOT = os.environ.get("REACH_NOTEBOOK_ROOT") or paths.NOTEBOOK
 SHARED = "_shared"
@@ -346,7 +347,93 @@ def file_path(path, name):
     return os.path.join(path, "files", safe_name(name))
 
 
+def keep_file(path, name, data):
+    """Saves a file under its name, or with a number when a different file has that name. Returns the name it got."""
+    name = safe_name(name)
+    stem, ext = os.path.splitext(name)
+    os.makedirs(os.path.join(path, "files"), exist_ok=True)
+    with _lock:
+        for n in range(1, 1000):
+            tail = f" ({n})" if n > 1 else ""
+            own = safe_name(stem[:max(1, 120 - len(tail) - len(ext))] + tail + ext)
+            fp = file_path(path, own)
+            if os.path.exists(fp):
+                if os.path.getsize(fp) == len(data):
+                    with open(fp, "rb") as f:
+                        same = f.read() == data
+                    if same:
+                        os.utime(fp)
+                        return own
+                continue
+            with open(fp, "wb") as f:
+                f.write(data)
+            return own
+    raise ValueError("There are too many files with that name.")
+
+
+def clean_uploads(user, needed, days=7):
+    """Removes attached files that no chat took over, after some days. needed(name): a saved chat still mentions it."""
+    up = nb_dir(user, "_uploads")
+    for f in list_files(up):
+        fp = os.path.join(up, "files", f["name"])
+        try:
+            if time.time() - os.path.getmtime(fp) > days * 86400 and not needed(f["name"]):
+                os.remove(fp)
+        except OSError:
+            pass
+
+
 # ---------- notebooks of a user ----------
+
+DELETED = "-deleted"      # no account's folder: safe_id never begins with a dash
+
+
+def own_notebook(user, chat):
+    """The folder of this chat's own notebook, or None: never a shared one, another chat's, or anything outside the
+    account's notebook folder."""
+    chat = str(chat or "")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{6,78}[A-Za-z0-9]", chat) or safe_id(user, "local") == SHARED:
+        return None
+    base = os.path.join(ROOT, safe_id(user, "local"))
+    path = nb_dir(user, chat)
+    if os.path.dirname(path) != base or os.path.basename(path) != chat or not os.path.isdir(path):
+        return None
+    if os.path.normcase(os.path.realpath(path)) != os.path.normcase(os.path.join(os.path.realpath(base), chat)):   # a link to elsewhere
+        return None
+    meta = glance(os.path.join(path, "meta.json"), None)
+    if not isinstance(meta, dict) or meta.get("chat") not in (None, "", chat):
+        return None
+    return path
+
+
+def delete_notebook(user, chat):
+    """Deletes a chat's own notebook with its files and everything the searches kept of it. True when it is gone.
+    It is moved away first, so a file that is in use leaves the whole notebook as it was."""
+    import meaning
+    path = own_notebook(user, chat)
+    if not path:
+        return False
+    with _lock:
+        db = reindex(user)
+        try:
+            texts = [c for (body,) in db.execute("select body from docs where book=?", (path,)).fetchall() for c in meaning.chunks(body)]
+            os.makedirs(os.path.join(ROOT, DELETED), exist_ok=True)
+            away = os.path.join(ROOT, DELETED, uuid.uuid4().hex)
+            os.rename(path, away)
+            db.execute("pragma secure_delete=on")
+            forget(db, path)
+            db.execute("insert into docs(docs) values('optimize')")   # or the words stay in the index's old parts
+            db.commit()
+        finally:
+            db.close()
+    meaning.forget(texts)
+    shutil.rmtree(away, ignore_errors=True)   # what another program holds now goes with the next daily cleaning
+    return True
+
+
+def empty_deleted():
+    shutil.rmtree(os.path.join(ROOT, DELETED), ignore_errors=True)
+
 
 def is_private(path):
     """A notebook imported from a .reachnb file belongs to its own chat only."""
@@ -515,29 +602,42 @@ def _index_db():
     os.makedirs(ROOT, exist_ok=True)
     db = sqlite3.connect(os.path.join(ROOT, "index.db"))
     db.execute("create virtual table if not exists docs using fts5(owner unindexed, book unindexed, kind unindexed, ref unindexed, body)")
-    db.execute("create table if not exists stamps(book text primary key, stamp real)")
+    db.execute("create table if not exists stamps(book text primary key, stamp real)")      # up to 1.6.7; its values stay as they are
+    db.execute("create table if not exists stamps2(book text primary key, stamp text)")
     return db
 
 
 def _book_stamp(p):
-    stamp = 0.0
+    """Changes when anything in the notebook does, also when a file is removed or replaced by an older one."""
+    parts = []
     for name in ("entries.jsonl", "searches.jsonl", "opened.jsonl", "meta.json"):
         fp = os.path.join(p, name)
         if os.path.exists(fp):
-            stamp = max(stamp, os.path.getmtime(fp))
+            parts.append((name, os.path.getmtime(fp), os.path.getsize(fp)))
     for f in list_files(p):
-        stamp = max(stamp, os.path.getmtime(os.path.join(p, "files", f["name"])))
-    return stamp
+        fp = os.path.join(p, "files", f["name"])
+        if os.path.exists(fp):
+            parts.append((f["name"], os.path.getmtime(fp), os.path.getsize(fp)))
+    return hashlib.sha256(repr(parts).encode("utf-8", "replace")).hexdigest()
+
+
+def forget(db, book):
+    db.execute("delete from docs where book=?", (book,))
+    db.execute("delete from stamps where book=?", (book,))
+    db.execute("delete from stamps2 where book=?", (book,))
 
 
 def reindex(user):
     db = _index_db()
     owner = safe_id(user, "local")
+    for (gone,) in db.execute("select book from stamps union select book from stamps2 union select distinct book from docs").fetchall():
+        if not os.path.isdir(gone):
+            forget(db, gone)
     for b in list_notebooks(user):
         key = b["path"]
         stamp = _book_stamp(key)
-        row = db.execute("select stamp from stamps where book=?", (key,)).fetchone()
-        if row and row[0] >= stamp:
+        row = db.execute("select stamp from stamps2 where book=?", (key,)).fetchone()
+        if row and row[0] == stamp:
             continue
         db.execute("delete from docs where book=?", (key,))
         own = SHARED if b["shared"] else owner
@@ -556,7 +656,7 @@ def reindex(user):
                 except OSError:
                     continue
                 db.execute("insert into docs values(?,?,?,?,?)", (own, key, "file", f["name"], body))
-        db.execute("insert or replace into stamps values(?,?)", (key, stamp))
+        db.execute("insert or replace into stamps2 values(?,?)", (key, stamp))
     db.commit()
     return db
 
@@ -606,7 +706,7 @@ def search_all(user, query, limit=15, here=None):
         (match, owner, limit * 5)).fetchall()
     out = []
     for book, kind, ref, snip, _ in rows:
-        meta = glance(os.path.join(book, "meta.json"), {})
+        meta = glance(os.path.join(book, "meta.json"), {"private_to_chat": True})
         if meta.get("private_to_chat") and book != here:
             continue
         if len(out) >= limit:

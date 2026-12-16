@@ -180,12 +180,12 @@ namespace ReachCode
             using (var p = Process.Start(psi))
             {
                 var sb = new StringBuilder();
-                p.OutputDataReceived += (s, e) => { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
-                p.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
+                var all = new Tools.Output(p, d => { lock (sb) sb.AppendLine(d); });
                 p.BeginOutputReadLine(); p.BeginErrorReadLine(); p.StandardInput.Close();
                 if (!p.WaitForExit(10000)) { try { p.Kill(); } catch { } return null; }
-                p.WaitForExit();
-                var said = sb.ToString().Trim();
+                all.Rest();
+                string said;
+                lock (sb) said = sb.ToString().Trim();
                 return Regex.IsMatch(said, errors) ? said : null;
             }
         }

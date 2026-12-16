@@ -79,7 +79,7 @@ namespace ReachCode
             try
             {
                 Dictionary<string, object> m;
-                lock (chats) m = chats.Values.Where(c => c.Project != null || c.Mode != "ask").ToDictionary(c => c.Id, c => (object)(c.Cp.Changes.Count == 0 ? Json.D("project", c.Project, "mode", c.Mode)
+                lock (chats) m = chats.Values.Where(c => c.Project != null || c.Mode != "ask" || c.Cp.Changes.Count > 0).ToDictionary(c => c.Id, c => (object)(c.Cp.Changes.Count == 0 ? Json.D("project", c.Project, "mode", c.Mode)
                     : Json.D("project", c.Project, "mode", c.Mode, "backups", c.Cp.SessionId, "turn", c.Turn)));
                 lock (saving) File.WriteAllText(ChatsFile, Json.Write(Json.D("last", lastProject, "chats", m)));
             }
@@ -104,9 +104,51 @@ namespace ReachCode
             }
         }
 
+        /// <summary>The chat with this id. A new chat has no id until its first message is sent: what was set while it was
+        /// "new" (folder, mode, that first message) moves to the id the page gives it, and "new" starts empty again.</summary>
+        Chat Open(string id)
+        {
+            bool known;
+            lock (chats) known = chats.ContainsKey(id);
+            var chat = Get(id);
+            if (known || chat.Id == "new") return chat;
+            if (chat.Cp.Saved)   // changed files before, but wasn't in the saved list: its Undo history is still there
+            {
+                chat.Cp.Load();
+                lock (chat.Changes) chat.Changes.AddRange(chat.Cp.Changes);
+                chat.Turn = chat.Cp.Turn = chat.Cp.Changes.Select(c => Json.Int(c, "turn", 0)).DefaultIfEmpty(0).Max();
+                return chat;
+            }
+            lock (chats)
+            {
+                Chat n;
+                if (chats.TryGetValue("new", out n) && (n.Turn > 0 || n.Project != null))
+                {
+                    chat.Project = n.Project; chat.Mode = n.Mode; chat.Turn = n.Turn; chat.Allow = n.Allow; chat.Todos = n.Todos;
+                    chat.InstructionsGiven = n.InstructionsGiven;
+                    // the first message's file changes and their backups come along, so Changes, Undo and Rewind see them
+                    chat.Cp = n.Cp; chat.Cp.Turn = n.Turn; Watch(chat);
+                    lock (n.Changes) lock (chat.Changes) chat.Changes.InsertRange(0, n.Changes);
+                    chats.Remove("new");
+                    SaveChats();
+                }
+            }
+            return chat;
+        }
+
         void Watch(Chat chat)
         {
             chat.Cp.OnChange = ch => { lock (chat.Changes) if (!chat.Changes.Contains(ch)) chat.Changes.Add(ch); chat.Cp.Save(); SaveChats(); };
+        }
+
+        // Between two tool calls the model is thinking and nothing runs here, so the page says while a reply is going on.
+        long lastUse = DateTime.UtcNow.Ticks, lastReply;
+        void Used() { Interlocked.Exchange(ref lastUse, DateTime.UtcNow.Ticks); }
+        /// <summary>Nothing runs, no reply is going on, and that for this long.</summary>
+        public bool IdleFor(TimeSpan t)
+        {
+            var now = DateTime.UtcNow.Ticks;
+            return !Busy && now - Interlocked.Read(ref lastUse) >= t.Ticks && now - Interlocked.Read(ref lastReply) >= t.Ticks;
         }
 
         public bool Busy { get { lock (pending) return running > 0 || pending.Count > 0 || Tools.Background.Values.Any(b => !b.P.HasExited); } }
@@ -125,35 +167,17 @@ namespace ReachCode
             {
                 if (r.Method == "GET") return new Response { Status = 405, ContentType = "text/plain", Body = Encoding.UTF8.GetBytes("no event stream") };
                 if (r.Method == "DELETE") return Response.JsonOf(Json.D("ok", true));
-                return Mcp(r);
+                Used();
+                try { return Mcp(r); } finally { Used(); }
             }
             var b = Json.Obj(r.Body) ?? new Dictionary<string, object>();
-            var wanted = Json.Str(b, "chat") ?? r.Q("chat") ?? current;
-            bool known;
-            lock (chats) known = chats.ContainsKey(wanted);
-            var chat = Get(wanted);
-            // A new chat has no id until its first message is sent: what was set while it was "new" (folder, mode, that
-            // first message) moves to the id the page gives it, and "new" starts empty again.
-            if (!known && chat.Id != "new")
-                lock (chats)
-                {
-                    Chat n;
-                    if (chats.TryGetValue("new", out n) && (n.Turn > 0 || n.Project != null))
-                    {
-                        chat.Project = n.Project; chat.Mode = n.Mode; chat.Turn = n.Turn; chat.Allow = n.Allow; chat.Todos = n.Todos;
-                        chat.InstructionsGiven = n.InstructionsGiven;
-                        // the first message's file changes and their backups come along, so Changes, Undo and Rewind see them
-                        chat.Cp = n.Cp; chat.Cp.Turn = n.Turn; Watch(chat);
-                        lock (n.Changes) lock (chat.Changes) chat.Changes.InsertRange(0, n.Changes);
-                        chats.Remove("new");
-                        SaveChats();
-                    }
-                }
+            var chat = Open(Json.Str(b, "chat") ?? r.Q("chat") ?? current);
+            if (r.Q("replying") == "1" || Json.Bool(b, "replying", false)) Interlocked.Exchange(ref lastReply, DateTime.UtcNow.Ticks);
             switch (r.Path)
             {
                 case "/rc/context":
                     current = chat.Id;
-                    if (Json.Bool(b, "newTurn", false)) { chat.Turn++; chat.Cp.Turn = chat.Turn; if (chat.Cp.Changes.Count > 0) SaveChats(); }
+                    if (Json.Bool(b, "newTurn", false)) { Used(); chat.Turn++; chat.Cp.Turn = chat.Turn; if (chat.Cp.Changes.Count > 0) SaveChats(); }
                     return Response.JsonOf(State(chat));
                 case "/rc/state": return Response.JsonOf(State(chat));
                 case "/rc/update":
@@ -232,13 +256,14 @@ namespace ReachCode
 
         Dictionary<string, object> State(Chat c)
         {
-            List<object> p;
+            List<object> p, others;
+            lock (pending) others = pending.Values.Where(x => x.Chat != c.Id).Select(x => (object)x.Chat).Distinct().ToList();
             lock (pending) p = pending.Values.Where(x => x.Chat == c.Id).Select(x => (object)Json.D("id", x.Id, "tool", x.Tool, "show", x.Show, "canAlways", x.CanAlways)).ToList();
             List<object> ch;
             lock (c.Changes) ch = c.Changes.Select(x => (object)Json.D("id", Json.Str(x, "id"), "path", Json.Str(x, "path"), "turn", Json.Int(x, "turn", 0),
                 "time", Json.Str(x, "time"), "undone", Json.Bool(x, "undone", false), "created", !Json.Bool(x, "existed", true), "diff", x.ContainsKey("diff") ? x["diff"] : null)).ToList();
             return Json.D("chat", c.Id, "project", c.Project ?? lastProject, "projectChosen", c.Project != null, "mode", c.Mode, "modes", Modes, "turn", c.Turn,
-                          "pending", p, "changes", ch, "todos", c.Todos, "running", running, "version", App.Version, "agents", AgentRows(c),
+                          "pending", p, "waitingElsewhere", others, "changes", ch, "todos", c.Todos, "running", running, "version", App.Version, "agents", AgentRows(c),
                           "update", App.UpdateState, "updateError", App.UpdateError);
         }
 
@@ -293,10 +318,11 @@ namespace ReachCode
                         var args = Json.Sub(prm, "arguments") ?? new Dictionary<string, object>();
                         ToolResult tr;
                         Interlocked.Increment(ref running);
-                        try { tr = Call(name, args); }
+                        try { tr = Call(name, args, Json.Str(Json.Sub(prm, "_meta"), "reach/chat")); }
                         catch (Exception e) { Log.W("tool " + name + ": " + e); tr = ToolResult.Err(e.Message); }
                         finally { Interlocked.Decrement(ref running); }
-                        var content = new List<object> { Json.D("type", "text", "text", tr.Text) };
+                        // a data: line is how the chat page turns a tool's picture into one the model sees
+                        var content = new List<object> { Json.D("type", "text", "text", tr.Text + string.Concat(tr.Images.Select(i => "\n" + i))) };
                         return Result(id, Json.D("content", content, "isError", tr.IsError));
                     }
             }
@@ -352,12 +378,15 @@ namespace ReachCode
         }
 
         // ---------------------------------------------------------------- one tool call
-        ToolResult Call(string name, Dictionary<string, object> args)
+        /// <summary>id: the chat whose reply asked for this, or null (an older page) for the one on screen.</summary>
+        ToolResult Call(string name, Dictionary<string, object> args, string id = null)
         {
-            var chat = Get(current);
+            var chat = id == null ? Get(current) : Open(id);
             var project = chat.Project ?? lastProject;
             if (!new[] { "todo_write", "command_output", "stop_command" }.Contains(name) && (project == null || !Directory.Exists(project)))
                 return ToolResult.Err("No project folder is chosen for this chat. Ask the user to choose one with the folder button at the top of the chat (Reach App bar), then try again.");
+            // from its first tool call on the chat keeps its folder, also when another one is chosen elsewhere; a chat with a folder is saved, with what Undo needs
+            if (chat.Project == null && project != null && Directory.Exists(project)) { chat.Project = project; SaveChats(); }
             if (name == "todo_write")
             {
                 chat.Todos = Json.Arr(args, "todos");
@@ -514,6 +543,7 @@ namespace ReachCode
             {
                 var o = Json.Str(edits[i], "old_text", "");
                 var n = Json.Str(edits[i], "new_text", "");
+                if (!o.Contains("\r\n")) n = Tools.FileEnds(original, n);
                 bool all = Json.Bool(edits[i], "replace_all", false);
                 if (o.Length == 0) return ToolResult.Err("Edit " + (i + 1) + ": old_text is empty. Nothing was changed.");
                 int c = Count(text, o);

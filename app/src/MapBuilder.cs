@@ -225,19 +225,23 @@ namespace ReachCode
             using (var p = new Process { StartInfo = new ProcessStartInfo(Path.Combine(bin, "resourcecompiler.exe"), args) {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = bin } })
             {
-                DataReceivedEventHandler h = (s, e) => { if (e.Data != null) lock (text) if (text.Length < 2000000) text.Append(e.Data).Append('\n'); };
-                p.OutputDataReceived += h; p.ErrorDataReceived += h;
+                var all = new Tools.Output(p, d => { lock (text) if (text.Length < 2000000) text.Append(d).Append('\n'); });
                 var sw = Stopwatch.StartNew();
                 p.Start();
                 p.BeginOutputReadLine(); p.BeginErrorReadLine();
-                while (!p.WaitForExit(300))
+                Tools.Track(p);
+                try
                 {
-                    bool stop = stopped();
-                    if (!stop && sw.Elapsed.TotalMinutes < 60) continue;
-                    Tools.KillTree(p);
-                    return ToolResult.Err(stop ? "Stopped by the user." : "Stopped after an hour.");
+                    while (!p.WaitForExit(300))
+                    {
+                        bool stop = stopped();
+                        if (!stop && sw.Elapsed.TotalMinutes < 60) continue;
+                        Tools.KillTree(p);
+                        return ToolResult.Err(stop ? "Stopped by the user." : "Stopped after an hour.");
+                    }
                 }
-                p.WaitForExit();
+                finally { Tools.Untrack(p); }
+                all.Rest(stopped);
                 string log;
                 lock (text) log = text.ToString();
                 var logFile = Path.Combine(Paths.Dir(Path.Combine(Paths.Local, "maps")), map + "-compile.log");

@@ -58,6 +58,17 @@ function New-Fit($ngl, $moe, $ub, $est, $why) {
     [pscustomobject]@{ Ok = $true; GpuLayers = $ngl; CpuMoe = $moe; Ubatch = $ub; GpuNeed = $est.Gpu; RamNeed = $est.Ram; Why = $why; Warning = ''; Mlock = $true }
 }
 
+# An estimate that could not be made is $null, and to PowerShell "$null -le 5000" is true: never compare one directly.
+function Test-Fits($est, [int]$budget) { return $null -ne $est -and $est.Gpu -le $budget }
+
+function Get-TableFit($m, [int]$budget) {
+    # llama-fit-params gave no figures: a cautious table by free graphics memory (MiB, margin taken off), for a model of the default one's size
+    $size = (Get-Item $m.Model).Length
+    if ($size -gt 20GB) { return $null }
+    $row = @(@(22000, 0), @(14000, 20), @(10000, 29), @(6400, 38), @(4800, 999)) | Where-Object { $budget -ge $_[0] } | Select-Object -First 1
+    if ($row) { return New-Fit 999 $row[1] 2048 ([pscustomobject]@{ Gpu = 0; Ram = [int]($size / 1MB) }) 'from the fallback table (the estimate was not available)' }
+}
+
 function Find-Fit($hw, $m, [int]$margin, [switch]$CpuOnly) {
     $script:FitCache = @{}
     $ramMargin = 2048
@@ -65,31 +76,25 @@ function Find-Fit($hw, $m, [int]$margin, [switch]$CpuOnly) {
     $fit = $null
     if (-not $CpuOnly -and $budget -gt 0) {
         $probe = Get-Estimate $m 999 0 2048
-        if ($null -eq $probe) {
-            # llama-fit-params gave no figures: a cautious table by free graphics memory (MiB, margin taken off), for a model of the default one's size
-            $size = (Get-Item $m.Model).Length
-            if ($size -le 20GB) {
-                $row = @(@(22000, 0), @(14000, 20), @(10000, 29), @(6400, 38), @(4800, 999)) | Where-Object { $budget -ge $_[0] } | Select-Object -First 1
-                if ($row) { $fit = New-Fit 999 $row[1] 2048 ([pscustomobject]@{ Gpu = 0; Ram = [int]($size / 1MB) }) 'from the fallback table (the estimate was not available)' }
-            }
-        }
+        if ($null -eq $probe) { $fit = Get-TableFit $m $budget }
         else {
             foreach ($ub in 2048, 1024, 512) {
                 $all = Get-Estimate $m 999 999 $ub
-                if ($null -eq $all -or $all.Gpu -gt $budget) { continue }
+                if (-not (Test-Fits $all $budget)) { continue }
                 # fewest expert layers in system memory that fits (the need falls steadily as more go there)
                 $lo = 0; $hi = 128
-                if ((Get-Estimate $m 999 128 $ub).Gpu -gt $budget) { $hi = 999 }
-                else { while ($lo -lt $hi) { $mid = [int][math]::Floor(($lo + $hi) / 2); if ((Get-Estimate $m 999 $mid $ub).Gpu -le $budget) { $hi = $mid } else { $lo = $mid + 1 } } }
+                if (-not (Test-Fits (Get-Estimate $m 999 128 $ub) $budget)) { $hi = 999 }
+                else { while ($lo -lt $hi) { $mid = [int][math]::Floor(($lo + $hi) / 2); if (Test-Fits (Get-Estimate $m 999 $mid $ub) $budget) { $hi = $mid } else { $lo = $mid + 1 } } }
                 $fit = New-Fit 999 $hi $ub (Get-Estimate $m 999 $hi $ub) $(if ($hi -eq 0) { 'the whole model fits on the graphics card' } else { "the expert part of $hi layers is kept in system memory" })
                 break
             }
             if (-not $fit) {
                 # even with every expert layer in system memory it doesn't fit: put fewer layers on the card
                 $lo = 0; $hi = 128
-                while ($lo -lt $hi) { $mid = [int][math]::Ceiling(($lo + $hi) / 2); if ((Get-Estimate $m $mid 999 512).Gpu -le $budget) { $lo = $mid } else { $hi = $mid - 1 } }
+                while ($lo -lt $hi) { $mid = [int][math]::Ceiling(($lo + $hi) / 2); if (Test-Fits (Get-Estimate $m $mid 999 512) $budget) { $lo = $mid } else { $hi = $mid - 1 } }
                 if ($lo -gt 0) { $fit = New-Fit $lo 999 512 (Get-Estimate $m $lo 999 512) "only $lo layers fit on the graphics card" }
             }
+            if ($fit -and $null -eq $fit.GpuNeed) { $fit = Get-TableFit $m $budget }
         }
     }
     if (-not $fit) {

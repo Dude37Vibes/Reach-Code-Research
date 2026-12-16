@@ -39,15 +39,31 @@ namespace ReachSetup
     static class ProgramFiles
     {
         static readonly string[] Folders = { "versions", "llama", "python" };
-        static readonly string[] Files = { "reach.ps1", "current.txt", "reach-server.json", "Reach Server Setup.exe" };
+        // the last two are removed only when everything else is gone, so a failed uninstall can be tried again
+        static readonly string[] Files = { "reach.ps1", "current.txt", Engine.JournalName, "reach-server.json", "Reach Server Setup.exe" };
 
         static string Full(string p) { return Path.GetFullPath(p).TrimEnd('\\') + "\\"; }
+
+        static string Plain(string path)
+        {
+            var n = Path.GetFileName(path);
+            return n.EndsWith(".new", StringComparison.OrdinalIgnoreCase) || n.EndsWith(".old", StringComparison.OrdinalIgnoreCase) ? n.Substring(0, n.Length - 4) : n;
+        }
+
+        /// <summary>Did Reach make this? A folder named "python" or "llama" is Reach's only with the mark the installer leaves in it.</summary>
+        static bool Ours(string path)
+        {
+            var n = Plain(path);
+            if (!Directory.Exists(path)) return Files.Contains(n, StringComparer.OrdinalIgnoreCase);
+            if (!Folders.Contains(n, StringComparer.OrdinalIgnoreCase)) return false;
+            if (n.Equals("versions", StringComparison.OrdinalIgnoreCase)) { Version v; return Directory.GetFileSystemEntries(path).All(e => Directory.Exists(e) && Version.TryParse(Plain(e), out v)); }
+            return Directory.GetFiles(path, ".reach-*").Length > 0 || !Directory.EnumerateFileSystemEntries(path).Any();
+        }
 
         /// <summary>The folder holds something that isn't Reach's.</summary>
         public static bool Foreign(string home)
         {
-            return Directory.Exists(home) && !File.Exists(Path.Combine(home, "reach-server.json")) && Directory.GetFileSystemEntries(home).Any(e =>
-                !(Directory.Exists(e) ? Folders : Files).Contains(Path.GetFileName(e), StringComparer.OrdinalIgnoreCase));
+            return Directory.Exists(home) && !File.Exists(Path.Combine(home, "reach-server.json")) && Directory.GetFileSystemEntries(home).Any(e => !Ours(e));
         }
 
         /// <summary>Why these two folders can't be used for a new install, or null.</summary>
@@ -63,8 +79,11 @@ namespace ReachSetup
         public static string Remove(string home)
         {
             string error = null;
-            foreach (var n in Folders) try { var p = Path.Combine(home, n); if (Directory.Exists(p)) Directory.Delete(p, true); } catch (Exception e) { error = e.Message; }
-            foreach (var n in Files) try { File.Delete(Path.Combine(home, n)); } catch (Exception e) { error = e.Message; }
+            if (!Directory.Exists(home)) return null;
+            foreach (var d in Directory.GetDirectories(home).Where(Ours)) try { Directory.Delete(d, true); } catch (Exception e) { error = e.Message; }
+            if (error != null) return error;
+            foreach (var f in Directory.GetFiles(home).Where(Ours).OrderBy(f => Array.FindIndex(Files, n => n.Equals(Plain(f), StringComparison.OrdinalIgnoreCase))))
+                try { File.Delete(f); } catch (Exception e) { return e.Message; }
             try { if (Directory.Exists(home) && !Directory.EnumerateFileSystemEntries(home).Any()) Directory.Delete(home); } catch (Exception e) { error = e.Message; }
             return error;
         }
@@ -143,6 +162,25 @@ namespace ReachSetup
             return File.Exists(f) ? Js.Deserialize<Dictionary<string, object>>(File.ReadAllText(f)) : null;
         }
 
+        /// <summary>The port Reach answers on: server.ini first (the user may have changed it there), then what the installer wrote, then 8080.</summary>
+        public static int Port(string data, Dictionary<string, object> info)
+        {
+            int port;
+            try
+            {
+                var section = "";
+                foreach (var line in File.ReadAllLines(Path.Combine(data, @"settings\server.ini")))
+                {
+                    var l = line.Trim(); var i = l.IndexOf('=');
+                    if (l.StartsWith(";") || l.StartsWith("#")) continue;
+                    if (l.StartsWith("[") && l.EndsWith("]")) section = l.Trim('[', ']').Trim().ToLowerInvariant();
+                    else if (section == "server" && i > 0 && l.Substring(0, i).Trim().ToLowerInvariant() == "gateway_port" && int.TryParse(l.Substring(i + 1).Trim(), out port) && port > 0 && port < 65536) return port;
+                }
+            }
+            catch (Exception) { }   // no settings yet, or not readable now
+            return info != null && info.ContainsKey("gateway_port") && int.TryParse(info["gateway_port"].ToString(), out port) ? port : 8080;
+        }
+
         // ---------------- hardware ----------------
         public class Hardware { public string Gpu = "", Driver = ""; public int VramMiB; public long RamMiB; public bool Nvidia { get { return VramMiB > 0; } } }
 
@@ -167,7 +205,8 @@ namespace ReachSetup
             return h;
         }
 
-        public static string RunCapture(string exe, string args, int timeoutMs, Dictionary<string, string> env = null, string stdin = null)
+        /// <summary>Runs a program without a window and returns what it printed. When the time is up, or on Cancel, it is ended with everything it started.</summary>
+        public static string RunCapture(string exe, string args, int timeoutMs, Dictionary<string, string> env = null, string stdin = null, CancellationToken cancel = default(CancellationToken))
         {
             var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true, RedirectStandardInput = stdin != null };
             if (env != null) foreach (var kv in env) psi.EnvironmentVariables[kv.Key] = kv.Value;
@@ -175,7 +214,15 @@ namespace ReachSetup
             {
                 if (stdin != null) { p.StandardInput.WriteLine(stdin); p.StandardInput.Close(); }
                 var o = p.StandardOutput.ReadToEndAsync(); var e = p.StandardError.ReadToEndAsync();
-                if (!p.WaitForExit(timeoutMs)) { try { p.Kill(); } catch { } throw new TimeoutException(Path.GetFileName(exe) + " didn't finish in time"); }
+                var until = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+                while (!p.WaitForExit(300))
+                {
+                    if (DateTime.UtcNow < until && !cancel.IsCancellationRequested) continue;
+                    try { Process.Start(new ProcessStartInfo("taskkill", "/T /F /PID " + p.Id) { UseShellExecute = false, CreateNoWindow = true }).WaitForExit(20000); } catch { }
+                    try { if (!p.HasExited) p.Kill(); } catch { }
+                    cancel.ThrowIfCancellationRequested();
+                    throw new TimeoutException(Path.GetFileName(exe) + " didn't finish in time");
+                }
                 return o.Result + e.Result;
             }
         }
@@ -204,6 +251,8 @@ namespace ReachSetup
         public Prog.Hardware Hw;
         public List<Ext> Needed;
         public bool DockerReady;
+        public bool Installed;          // the new files are in place; what follows can be skipped or done later
+        public bool KeepOld;            // the updater keeps the replaced files until the new version answers
 
         [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
         static extern bool CreateHardLink(string newFile, string existingFile, IntPtr security);
@@ -235,61 +284,214 @@ namespace ReachSetup
             return false;
         }
 
-        public void Install(bool firstInstall)
+        /// <summary>Prepares everything beside what is in use, then stops Reach, exchanges the two and, if anything goes wrong, puts the old parts back.</summary>
+        public void Install()
         {
             Directory.CreateDirectory(O.Home); Directory.CreateDirectory(O.Data);
             Log("Reach Server " + Prog.Version + ": program folder " + O.Home + ", data folder " + O.Data);
+            Recover();
+            var before = Prog.InstallInfo(O.Home);
+            ready.Clear();
             ExtractProgram();
             var dl = Path.Combine(O.Data, "downloads");
-            foreach (var e in Needed)
+            var started = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < Needed.Count; i++)
             {
+                var e = Needed[i];
                 Cancel.ThrowIfCancellationRequested();
-                if (AlreadyThere(e)) { Log("Already in place: " + e.Name); continue; }
                 if (e.Id == "docker") { InstallDocker(e, dl); continue; }
-                string file = e.SaveAs != null ? Expand(e.SaveAs) : Path.Combine(dl, e.FileName);
-                if (e.LocalSource != null)
+                var target = Expand(e.SaveAs ?? e.UnpackTo);
+                // the first piece of a folder replaces the whole folder, so the pieces after it are unpacked again too
+                if (AlreadyThere(e) && !started.Contains(target)) { Log("Already in place: " + e.Name); continue; }
+                if (e.SaveAs != null && Same(target, e)) { File.WriteAllText(target + ".sha256", e.Sha256); Log("Already in place: " + e.Name); continue; }
+                string file = e.SaveAs == null ? Path.Combine(dl, e.FileName) : File.Exists(target) ? target + ".new" : target;
+                if (Same(file, e)) Log("Already downloaded: " + e.Name);
+                else if (e.LocalSource != null)
                 {
                     Log("Checking " + Path.GetFileName(e.LocalSource) + " from your folder...");
-                    var got = Release.FileSha256(e.LocalSource, d => Progress("Checking " + e.Name, d, e.Size));
+                    var got = Hash(e.LocalSource, e);
                     if (got != e.Sha256) throw new IOException(e.LocalSource + " isn't the expected file (its SHA-256 differs). Remove it from that folder, or let the installer download it.");
                     Directory.CreateDirectory(Path.GetDirectoryName(file));
                     if (O.LinkLocal && e.SaveAs != null && !File.Exists(file) && CreateHardLink(file, e.LocalSource, IntPtr.Zero)) Log("Linked it into place.");
-                    else if (!string.Equals(Path.GetFullPath(e.LocalSource), Path.GetFullPath(file), StringComparison.OrdinalIgnoreCase))
+                    else
                     {
                         Log("Copying it into place...");
                         CopyWithProgress(e.LocalSource, file, e.Name);
                     }
                 }
-                else if (!(e.UnpackTo != null && File.Exists(file) && Release.FileSha256(file) == e.Sha256))
+                else
                 {
                     Log("Downloading " + e.Name + " (" + Prog.Human(e.Size) + ") from " + new Uri(e.Url).Host + "...");
                     Release.Download(e.Url, file, e.Size, e.Sha256, Prog.AllowedHosts(), (d, t) => Progress("Downloading " + e.Name, d, t), Cancel);
                 }
-                if (e.UnpackTo != null) Unpack(file, Expand(e.UnpackTo), e);
-                else File.WriteAllText(file + ".sha256", e.Sha256);
+                if (e.UnpackTo != null)
+                {
+                    bool whole = !Needed.Take(i).Any(x => x.UnpackTo == e.UnpackTo);
+                    if (started.Add(target)) { Begin(target, whole); ready.Add(target); }
+                    Unpack(file, target + ".new", e);
+                }
+                else if (file == target) File.WriteAllText(target + ".sha256", e.Sha256);
+                else { File.WriteAllText(target + ".sha256.new", e.Sha256); ready.Add(target); ready.Add(target + ".sha256"); }
                 Log("Done: " + e.Name);
             }
-            WriteInstallInfo(Prog.Version);
-            if (firstInstall && !string.IsNullOrEmpty(O.User)) CreateAccount();
+            foreach (var t in started) File.Delete(Path.Combine(t + ".new", ".reach-new"));
+            Cancel.ThrowIfCancellationRequested();
+            if (before != null)
+            {
+                Log("Stopping Reach...");
+                Prog.RunCapture("powershell", "-NoProfile -ExecutionPolicy Bypass -File \"" + Path.Combine(VersionDir(Prog.Version) + ".new", "reach-server.ps1") + "\" stop", 300000);
+            }
+            SwapIn(before != null ? before["version"] as string : null);
+            Installed = true;
+            try { Finish(before); }
+            catch (OperationCanceledException) { if (!KeepOld) Commit(); throw; }
+            if (!KeepOld) Commit();
+        }
+
+        void Finish(Dictionary<string, object> before)
+        {
+            if (!string.IsNullOrEmpty(O.User)) CreateAccount();
             if (O.Shortcuts) Shortcuts();
-            if (O.Register) Register();
-            if (O.Firewall) Firewall(true, O.GatewayPort);
+            if (O.Firewall)
+            {
+                object was;
+                if (before != null && before.TryGetValue("gateway_port", out was) && was.ToString() != O.GatewayPort.ToString()) Firewall(false, Convert.ToInt32(was));
+                Firewall(true, O.GatewayPort);
+            }
             DockerReady = O.Docker && Prog.DockerExe() != null && DockerAnswers();
             if (DockerReady) SetupDockerParts();
             else if (O.Docker) Log("Docker isn't running yet. After it has started (a restart may be needed), use \"Finish research tools setup\" in the Start menu, or start Reach: it finishes then.");
-            if (O.VerifyLoad) VerifyLoad();
+            if (!O.VerifyLoad || VerifyLoad()) return;
+            // a changed llama.cpp, Python or model that doesn't work here: the parts that did are still there
+            if (before != null && ready.Any(t => !t.StartsWith(VersionDir(Prog.Version), StringComparison.OrdinalIgnoreCase) && !t.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && (Directory.Exists(t + ".old") || File.Exists(t + ".old"))))
+            {
+                RollBack();
+                throw new InvalidOperationException("the model didn't load with the new parts, so Reach went back to " + before["version"] + ". Close other programs and run this installer again, or start Reach as it was.");
+            }
+            Log("The model didn't load with these settings. Reach is installed; see the lines above. Reach works out the fit again at every start, so closing other programs and starting it may be enough.");
+        }
+
+        // ---------------- exchanging the prepared parts with the ones in use
+        public const string JournalName = "install-in-progress.txt";
+        readonly List<string> ready = new List<string>();     // each has its new content beside it, as <path>.new
+        string Journal { get { return Path.Combine(O.Home, JournalName); } }
+
+        string Hash(string file, Ext e) { return Release.FileSha256(file, d => { Cancel.ThrowIfCancellationRequested(); Progress("Checking " + e.Name, d, e.Size); }); }
+        bool Same(string file, Ext e) { return File.Exists(file) && new FileInfo(file).Length == e.Size && Hash(file, e) == e.Sha256; }
+        static bool Exists(string path) { return Directory.Exists(path) || File.Exists(path); }
+        static void Delete(string path) { if (Directory.Exists(path)) Directory.Delete(path, true); else if (File.Exists(path)) File.Delete(path); }
+
+        static void Move(string from, string to)
+        {
+            // a program that was just stopped can hold its files a moment longer
+            for (int i = 0; ; i++)
+                try { if (Directory.Exists(from)) Directory.Move(from, to); else File.Move(from, to); return; }
+                catch (Exception e)
+                {
+                    if (!(e is IOException || e is UnauthorizedAccessException)) throw;
+                    if (i >= 60) throw new IOException("Couldn't replace " + (from.EndsWith(".new") ? to : from) + " (" + e.Message.TrimEnd('.') + "). Is another program using it?", e);
+                    Thread.Sleep(500);
+                }
+        }
+
+        /// <summary>The journal is on the disk, whole, before anything is exchanged, also if the power fails now.</summary>
+        void WriteJournal(IEnumerable<string> lines)
+        {
+            var bytes = new System.Text.UTF8Encoding(false).GetBytes(string.Join("\r\n", lines) + "\r\n");
+            using (var f = new FileStream(Journal + ".tmp", FileMode.Create, FileAccess.Write)) { f.Write(bytes, 0, bytes.Length); f.Flush(true); }
+            if (File.Exists(Journal)) File.Replace(Journal + ".tmp", Journal, null); else File.Move(Journal + ".tmp", Journal);
+        }
+
+        /// <summary>The journal's lines, or null when there are none to go by.</summary>
+        string[] ReadJournal()
+        {
+            var lines = File.ReadAllLines(Journal).Where(l => l.Trim('\0', ' ') != "").ToArray();
+            return lines.Length > 0 && lines[0].StartsWith("from ", StringComparison.Ordinal) && !lines.Any(l => l.IndexOf('\0') >= 0) ? lines : null;
+        }
+
+        /// <summary>No part was exchanged under a journal that isn't whole. Should a part still lie aside with nothing in its place, it goes back.</summary>
+        void NoJournal()
+        {
+            Log("Its record can't be read, so no part had been exchanged yet.");
+            foreach (var dir in new[] { O.Home, Path.Combine(O.Home, "versions"), Path.Combine(O.Data, "models") }.Where(Directory.Exists))
+                foreach (var old in Directory.GetFileSystemEntries(dir, "*.old"))
+                {
+                    var t = old.Substring(0, old.Length - 4);
+                    if (!Exists(t)) { Move(old, t); Log("Put back: " + t); }
+                }
+            File.Delete(Journal);
+        }
+
+        void SwapIn(string previous)
+        {
+            foreach (var t in ready) Delete(t + ".old");
+            WriteJournal(new[] { "from " + previous }.Concat(ready));
+            try
+            {
+                foreach (var t in ready)
+                {
+                    if (Exists(t)) Move(t, t + ".old");
+                    Move(t + ".new", t);
+                }
+                WriteInstallInfo(Prog.Version);
+                WriteJournal(new[] { "from " + previous }.Concat(ready).Concat(new[] { "done" }));
+            }
+            catch { RollBack(); throw; }
+        }
+
+        /// <summary>Puts the parts in use before this install back, and the version they belong to.</summary>
+        public void RollBack()
+        {
+            if (!File.Exists(Journal)) return;
+            var lines = ReadJournal();
+            if (lines == null) { NoJournal(); return; }
+            foreach (var t in lines.Skip(1).Where(l => l != "done"))
+            {
+                if (!Exists(t + ".old"))
+                {
+                    // the mark of a new model file, where the old one had none: it must not stay beside the old file
+                    if (t.EndsWith(".sha256", StringComparison.Ordinal) && !Exists(t + ".new")) Delete(t);
+                    continue;
+                }
+                if (Exists(t)) { Delete(t + ".new"); Move(t, t + ".new"); }
+                Move(t + ".old", t);
+                try { Delete(t + ".new"); } catch { }
+            }
+            var previous = lines[0].Substring(5).Trim();
+            if (previous != "") WriteInstallInfo(previous);
+            File.Delete(Journal);
+            Log("Everything is back as it was before.");
+        }
+
+        /// <summary>The new parts are kept: the old ones go.</summary>
+        public void Commit()
+        {
+            if (!File.Exists(Journal)) return;
+            var lines = ReadJournal();
+            if (lines == null) { NoJournal(); return; }
+            var parts = lines.Skip(1).Where(l => l != "done").ToList();
+            File.Delete(Journal);
+            foreach (var t in parts) try { Delete(t + ".old"); } catch (Exception e) { Log("Left behind: " + t + ".old (" + e.Message + ")"); }
+        }
+
+        /// <summary>An earlier install that was cut off, by a power failure for example, is finished or undone first.</summary>
+        void Recover()
+        {
+            if (!File.Exists(Journal)) return;
+            Log("An earlier install was cut off.");
+            var lines = ReadJournal();
+            if (lines != null && lines.Last() == "done") Commit(); else RollBack();
         }
 
         void ExtractProgram()
         {
             var dir = VersionDir(Prog.Version);
             Log("Unpacking Reach " + Prog.Version + "...");
-            var tmp = dir + ".new";
-            if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
+            if (Directory.Exists(Path.GetDirectoryName(dir)))
+                foreach (var d in Directory.GetDirectories(Path.GetDirectoryName(dir), "*.new")) Delete(d);   // from installs that didn't finish
             using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("program.zip"))
-            using (var z = new ZipArchive(s)) z.ExtractToDirectory(tmp);
-            if (Directory.Exists(dir)) Directory.Delete(dir, true);
-            Directory.Move(tmp, dir);
+            using (var z = new ZipArchive(s)) z.ExtractToDirectory(dir + ".new");
+            ready.Add(dir);
             // a stable entry point for shortcuts: runs whichever version current.txt names
             File.WriteAllText(Path.Combine(O.Home, "reach.ps1"),
                 "# Runs the current Reach version's launcher (current.txt names it). Arguments: start [-Open], stop, status, setup-docker\r\n" +
@@ -298,22 +500,33 @@ namespace ReachSetup
                 "exit $LASTEXITCODE\r\n");
             var self = Assembly.GetExecutingAssembly().Location;
             var keep = Path.Combine(O.Home, "Reach Server Setup.exe");
-            if (!string.Equals(self, keep, StringComparison.OrdinalIgnoreCase)) File.Copy(self, keep, true);
+            if (!string.Equals(self, keep, StringComparison.OrdinalIgnoreCase)) { File.Copy(self, keep + ".new", true); ready.Add(keep); }
+        }
+
+        /// <summary>Starts the new content of a folder: empty, or a copy of what is there when only a part of it changes.</summary>
+        void Begin(string target, bool whole)
+        {
+            Delete(target + ".new");
+            Directory.CreateDirectory(target + ".new");
+            File.WriteAllText(Path.Combine(target + ".new", ".reach-new"), "");
+            if (whole || !Directory.Exists(target)) return;
+            foreach (var f in Directory.GetFiles(target, "*", SearchOption.AllDirectories))
+            {
+                var to = target + ".new" + f.Substring(target.Length);
+                Directory.CreateDirectory(Path.GetDirectoryName(to));
+                File.Copy(f, to, true);
+            }
         }
 
         void Unpack(string zip, string target, Ext e)
         {
             Log("Unpacking " + e.Name + "...");
-            // the CUDA runtime goes into the same folder as llama.cpp, so only the first of the two clears it
-            if (Directory.Exists(target) && e.Id != "cudart")
-                foreach (var f in Directory.GetFiles(target)) File.Delete(f);
-            Directory.CreateDirectory(target);
             using (var z = ZipFile.OpenRead(zip))
                 foreach (var en in z.Entries)
                 {
                     if (string.IsNullOrEmpty(en.Name)) continue;
                     var dest = Path.GetFullPath(Path.Combine(target, en.FullName));
-                    if (!dest.StartsWith(Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase)) continue;   // no paths outside the target
+                    if (!dest.StartsWith(Path.GetFullPath(target) + "\\", StringComparison.OrdinalIgnoreCase)) continue;   // no paths outside the target
                     Directory.CreateDirectory(Path.GetDirectoryName(dest));
                     en.ExtractToFile(dest, true);
                 }
@@ -338,6 +551,7 @@ namespace ReachSetup
             File.WriteAllText(Path.Combine(O.Home, "current.txt"), current);
             File.WriteAllText(Path.Combine(O.Home, "reach-server.json"), Prog.Js.Serialize(new Dictionary<string, object> {
                 { "data", O.Data }, { "version", current }, { "gateway_port", O.GatewayPort } }));
+            if (O.Register) Register(current);
         }
 
         string Python { get { return Path.Combine(O.Home, @"python\python.exe"); } }
@@ -380,15 +594,15 @@ namespace ReachSetup
             sc.Save();
         }
 
-        public void Register()
+        void Register(string version)
         {
             using (var k = Registry.CurrentUser.CreateSubKey(Prog.UninstallKey))
             {
                 k.SetValue("DisplayName", Prog.Product);
-                k.SetValue("DisplayVersion", Prog.Version);
+                k.SetValue("DisplayVersion", version);
                 k.SetValue("Publisher", "Reach (open source)");
                 k.SetValue("InstallLocation", O.Home);
-                k.SetValue("DisplayIcon", Path.Combine(VersionDir(Prog.Version), @"app\static\brand\reach.ico"));
+                k.SetValue("DisplayIcon", Path.Combine(VersionDir(version), @"app\static\brand\reach.ico"));
                 k.SetValue("UninstallString", "\"" + Path.Combine(O.Home, "Reach Server Setup.exe") + "\" /uninstall");
                 k.SetValue("NoModify", 1, RegistryValueKind.DWord); k.SetValue("NoRepair", 1, RegistryValueKind.DWord);
                 k.SetValue("URLInfoAbout", "https://github.com/" + Release.Repo);
@@ -438,20 +652,24 @@ namespace ReachSetup
         {
             Log("Setting up the research tools in Docker (downloads about 6.5 GB of container images the first time)...");
             var r = Prog.RunCapture("powershell", "-NoProfile -ExecutionPolicy Bypass -File \"" + Path.Combine(O.Home, "reach.ps1") + "\" setup-docker", 3 * 3600 * 1000,
-                                    new Dictionary<string, string> { { "REACH_DATA", O.Data } });
+                                    new Dictionary<string, string> { { "REACH_DATA", O.Data } }, null, Cancel);
             Log(r.Trim().Length > 2000 ? r.Trim().Substring(r.Trim().Length - 2000) : r.Trim());
         }
 
         /// <summary>A short check that the model loads and answers on this PC with the settings in server.ini (by
         /// default llama.cpp sizes the split between the graphics card and system memory itself).</summary>
-        void VerifyLoad()
+        bool VerifyLoad()
         {
             Log("Checking that the model loads on this PC (this takes 1-5 minutes)...");
-            var stub = Path.Combine(O.Home, "reach.ps1");
-            var r = Prog.RunCapture("powershell", "-NoProfile -ExecutionPolicy Bypass -File \"" + Path.Combine(VersionDir(Prog.Version), "reach-server.ps1") + "\" check-model", 20 * 60 * 1000,
-                                    new Dictionary<string, string> { { "REACH_DATA", O.Data } });
+            string r;
+            try
+            {
+                r = Prog.RunCapture("powershell", "-NoProfile -ExecutionPolicy Bypass -File \"" + Path.Combine(VersionDir(Prog.Version), "reach-server.ps1") + "\" check-model", 20 * 60 * 1000,
+                                    new Dictionary<string, string> { { "REACH_DATA", O.Data } }, null, Cancel);
+            }
+            catch (TimeoutException) { Log("The check took more than 20 minutes, so it was stopped. Reach is installed; the first start shows whether the model loads."); return true; }
             Log(r.Trim());
-            if (!r.Contains("MODEL OK")) Log("The model didn't load with these settings. Reach is installed; see the lines above. Reach works out the fit again at every start, so closing other programs and starting it may be enough.");
+            return r.Contains("MODEL OK");
         }
     }
 
@@ -488,6 +706,7 @@ namespace ReachSetup
             O.Home = repair ? home : Path.Combine(local, @"Programs\Reach Server");
             var info = repair ? Prog.InstallInfo(home) : null;
             O.Data = info != null ? (string)info["data"] : Path.Combine(local, "Reach");
+            O.GatewayPort = Prog.Port(O.Data, info);
             Show(0);
         }
 
@@ -512,6 +731,7 @@ namespace ReachSetup
         void Next()
         {
             if (page == 1 && !CheckOptions()) return;
+            if (page == 3) { CancelInstall(); return; }
             if (page == 4 || next.Text == "Close") { Close(); return; }
             Show(page + 1);
         }
@@ -572,15 +792,24 @@ namespace ReachSetup
             return t;
         }
 
+        Action<string> tell = null;   // tests set this instead of showing a message
+        void Tell(string t) { if (tell != null) tell(t); else MessageBox.Show(this, t, Text); }
+
         bool CheckOptions()
         {
             O.Home = tHome.Text.Trim(); O.Data = tData.Text.Trim();
             if (!Path.IsPathRooted(O.Home) || !Path.IsPathRooted(O.Data)) { MessageBox.Show(this, "Please choose full folder paths.", Text); return false; }
             if (!repair)
             {
-                if (ProgramFiles.Foreign(O.Home)) tHome.Text = O.Home = Path.Combine(O.Home, Prog.Product);   // a folder with other files in it: use one of our own inside
+                // a folder with other files in it: one of our own inside, once the user has seen it
+                if (ProgramFiles.Foreign(O.Home) && Path.GetFileName(O.Home.TrimEnd('\\')) != Prog.Product)
+                {
+                    tHome.Text = Path.Combine(O.Home, Prog.Product);
+                    Tell("That folder already holds other files, so Reach would go into its own folder inside it:\n\n" + tHome.Text + "\n\nClick Next again if that's right, or choose another folder.");
+                    return false;
+                }
                 var wrong = ProgramFiles.Problem(O.Home, O.Data);
-                if (wrong != null) { MessageBox.Show(this, wrong, Text); return false; }
+                if (wrong != null) { Tell(wrong); return false; }
             }
             if (tUser != null)
             {
@@ -655,7 +884,6 @@ namespace ReachSetup
             f.Controls.Add(barText); f.Controls.Add(bar); f.Controls.Add(log);
             next.Text = "Cancel";
             cts = new CancellationTokenSource();
-            next.Click -= null;
             var eng = new Engine { O = O, Hw = hw, Needed = needed, Cancel = cts.Token };
             eng.Log = s => BeginInvoke((Action)(() => { log.AppendText(s + Environment.NewLine); }));
             DateTime lastUi = DateTime.MinValue;
@@ -665,22 +893,32 @@ namespace ReachSetup
                 lastUi = DateTime.Now;
                 BeginInvoke((Action)(() => { barText.Text = what + ": " + Prog.Human(done) + (total > 0 ? " of " + Prog.Human(total) : ""); bar.Value = total > 0 ? (int)Math.Min(1000, done * 1000 / total) : 0; }));
             };
-            bool firstInstall = !repair;
             Task.Run(() =>
             {
                 try
                 {
-                    eng.Install(firstInstall);
+                    eng.Install();
                     BeginInvoke((Action)(() => Done(true, null)));
                 }
-                catch (OperationCanceledException) { BeginInvoke((Action)(() => Done(false, "Cancelled. Downloads made so far are kept and resume next time."))); }
+                catch (OperationCanceledException) { BeginInvoke((Action)(() => Done(false, eng.Installed ? "Cancelled. Reach itself is installed; the remaining steps were skipped. Run this installer again to finish them." : "Cancelled. Nothing was changed; downloads made so far are kept and resume next time."))); }
                 catch (Exception e) { BeginInvoke((Action)(() => Done(false, e.Message))); }
             });
+        }
+
+        bool closeAfter;
+
+        /// <summary>Asks the running install to stop. It ends at the next safe point; Done then changes the button to Close.</summary>
+        void CancelInstall()
+        {
+            cts.Cancel();
+            next.Enabled = false; next.Text = "Stopping...";
         }
 
         void Done(bool ok, string error)
         {
             page = 4;
+            next.Enabled = true;
+            if (closeAfter) { Close(); return; }
             next.Text = "Close"; back.Enabled = false;
             if (ok)
             {
@@ -695,10 +933,17 @@ namespace ReachSetup
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (page == 3 && cts != null && !cts.IsCancellationRequested)
+            if (page == 3 && cts != null && e.CloseReason != CloseReason.WindowsShutDown)
             {
-                if (MessageBox.Show(this, "Stop the install? Downloads made so far are kept.", Text, MessageBoxButtons.YesNo) != DialogResult.Yes) { e.Cancel = true; return; }
-                cts.Cancel();
+                e.Cancel = true;   // the window stays until the install has stopped at a safe point
+                if (!cts.IsCancellationRequested)
+                {
+                    if (MessageBox.Show(this, "Stop the install? Downloads made so far are kept.", Text, MessageBoxButtons.YesNo) != DialogResult.Yes) return;
+                    if (page != 3) return;   // it ended while the question was open
+                    CancelInstall();
+                }
+                closeAfter = true;
+                return;
             }
             base.OnFormClosing(e);
         }
@@ -720,7 +965,7 @@ namespace ReachSetup
             var home = Path.GetFullPath(O.Home);
             var profile = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (home.StartsWith(Path.Combine(profile, "Programs"), StringComparison.OrdinalIgnoreCase)) { Console.Error.WriteLine("test installs never go into the real program folder"); return 2; }
-            int port; if (int.TryParse(arg("port") ?? "", out port)) O.GatewayPort = port;
+            int port; if (int.TryParse(arg("port") ?? "", out port)) O.GatewayPort = port; else O.GatewayPort = Prog.Port(O.Data, Prog.InstallInfo(home));
             if (O.User != null) O.Password = Console.In.ReadLine();
             var out_ = new StreamWriter(Path.Combine(Path.GetTempPath(), "reach-test-install.log"), true) { AutoFlush = true };
             Action<string> log = s => { Console.WriteLine(s); out_.WriteLine(DateTime.Now.ToString("s") + " " + s); };
@@ -739,8 +984,8 @@ namespace ReachSetup
                     }
             try
             {
-                eng.Install(true);
-                if (O.GatewayPort != 8080)   // the test's own ports in its settings
+                eng.Install();
+                if (arg("port") != null)   // the test's own ports in its settings
                 {
                     var ini = Path.Combine(O.Data, @"settings\server.ini");
                     Directory.CreateDirectory(Path.GetDirectoryName(ini));
@@ -782,36 +1027,37 @@ namespace ReachSetup
             var info = home != null ? Prog.InstallInfo(home) : null;
             if (info == null) return 2;
             var O = new Options { Home = home, Data = (string)info["data"], Firewall = false, Docker = false, Shortcuts = false, VerifyLoad = false, Register = !testMode,
-                                  GatewayPort = info.ContainsKey("gateway_port") ? Convert.ToInt32(info["gateway_port"]) : 8080 };
+                                  GatewayPort = Prog.Port((string)info["data"], info) };
+            Environment.CurrentDirectory = Path.GetTempPath();   // never hold a folder that is about to be exchanged
             var prev = (string)info["version"];
             var logFile = Path.Combine(O.Data, @"reach-data\update.log");
             Action<string> log = s => { try { File.AppendAllText(logFile, DateTime.Now.ToString("s") + " " + s + Environment.NewLine); } catch { } };
             var result = new Dictionary<string, object> { { "from", prev }, { "to", Prog.Version }, { "at", DateTime.Now.ToString("s") } };
             var hw = Prog.Detect();
-            var eng = new Engine { O = O, Hw = hw, Log = log, Cancel = CancellationToken.None };
+            var eng = new Engine { O = O, Hw = hw, Log = log, Cancel = CancellationToken.None, KeepOld = true };
             eng.Needed = Engine.Choose(Prog.ExternalList(), hw, false);
             var stub = Path.Combine(home, "reach.ps1");
             try
             {
                 log("update " + prev + " -> " + Prog.Version + ": preparing");
-                eng.Install(false);                       // new version folder and any changed outside files; current.txt -> new
-                Restart(stub);
-                if (Healthy(O.GatewayPort, healthMinutes)) { result["ok"] = true; log("update to " + Prog.Version + " is running"); Cleanup(home, Prog.Version, prev); }
+                eng.Install();                            // prepares everything, stops Reach, exchanges the parts; current.txt -> new
+                Start(stub);
+                if (Healthy(O.GatewayPort, healthMinutes)) { result["ok"] = true; log("update to " + Prog.Version + " is running"); eng.Commit(); Cleanup(home, Prog.Version, prev); }
                 else
                 {
                     log("the new version didn't answer within " + healthMinutes + " minutes: going back to " + prev);
                     RunStub(stub, "stop", 300000);
-                    eng.WriteInstallInfo(prev);
-                    Restart(stub);
+                    eng.RollBack();
+                    Start(stub);
                     result["ok"] = false; result["error"] = "Reach " + Prog.Version + " didn't start within " + healthMinutes + " minutes, so Reach went back to " + prev + ". See update.log.";
                 }
             }
             catch (Exception e)
             {
                 log("update failed: " + e.Message);
-                try { eng.WriteInstallInfo(prev); } catch { }
                 result["ok"] = false; result["error"] = e.Message;
-                if (!Healthy(O.GatewayPort, 0)) Restart(stub);
+                try { eng.RollBack(); } catch (Exception e2) { log("going back failed: " + e2.Message); result["error"] += " Going back failed too: " + e2.Message + " Run the Reach Server installer to repair it."; }
+                if (!Healthy(O.GatewayPort, 0)) Start(stub);
             }
             File.WriteAllText(Path.Combine(O.Data, @"reach-data\update-result.json"), Prog.Js.Serialize(result));
             return result.ContainsKey("ok") && (bool)result["ok"] ? 0 : 1;
@@ -822,9 +1068,8 @@ namespace ReachSetup
             Prog.RunCapture("powershell", "-NoProfile -ExecutionPolicy Bypass -File \"" + stub + "\" " + args, timeoutMs);
         }
 
-        static void Restart(string stub)
+        static void Start(string stub)
         {
-            RunStub(stub, "stop", 300000);
             Process.Start(new ProcessStartInfo("powershell", "-NoProfile -ExecutionPolicy Bypass -File \"" + stub + "\" start") { UseShellExecute = true, WindowStyle = ProcessWindowStyle.Minimized });
         }
 
@@ -875,7 +1120,7 @@ namespace ReachSetup
             }
             var info = Prog.InstallInfo(home);
             var data = info != null ? (string)info["data"] : null;
-            int port = info != null && info.ContainsKey("gateway_port") ? Convert.ToInt32(info["gateway_port"]) : 8080;
+            int port = Prog.Port(data ?? "", info), firstPort = Prog.Port("", info);
             using (var f = new Form { Text = "Uninstall Reach Server", Width = 620, Height = 300, StartPosition = FormStartPosition.CenterScreen, FormBorderStyle = FormBorderStyle.FixedDialog, Font = new Font("Segoe UI", 9.5f) })
             {
                 var p = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, Padding = new Padding(20) };
@@ -890,11 +1135,16 @@ namespace ReachSetup
                 try { Prog.RunCapture("powershell", "-NoProfile -ExecutionPolicy Bypass -File \"" + Path.Combine(home, "reach.ps1") + "\" stop", 300000); } catch { }
                 var eng = new Engine { O = new Options { Home = home, Data = data } };
                 eng.Firewall(false, port);
+                if (firstPort != port) eng.Firewall(false, firstPort);
                 var menu = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), Prog.Product);
                 try { if (Directory.Exists(menu)) Directory.Delete(menu, true); } catch { }
                 try { File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Reach Server.lnk")); } catch { }
                 var left = ProgramFiles.Remove(home);
-                if (left != null) MessageBox.Show("Some program files couldn't be removed: " + left, Prog.Product);
+                if (left != null)
+                {
+                    MessageBox.Show("Some program files couldn't be removed: " + left + "\n\nYour data wasn't touched. Restart the PC and uninstall Reach Server again from Windows Settings.", Prog.Product);
+                    return 1;
+                }
                 if (data != null && cModels.Checked) try { Directory.Delete(Path.Combine(data, "models"), true); } catch { }
                 if (data != null && cData.Checked)
                     foreach (var sub in new[] { "reach-data", "notebook", "settings", "backups", "research-scripts", "searxng", "downloads" })

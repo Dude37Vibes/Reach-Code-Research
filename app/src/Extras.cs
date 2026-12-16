@@ -80,18 +80,20 @@ namespace ReachCode
                 var sb = new StringBuilder();
                 using (var p = new Process { StartInfo = psi })
                 {
-                    p.OutputDataReceived += (s, e) => { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
-                    p.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
+                    var all = new Tools.Output(p, d => { lock (sb) sb.AppendLine(d); });
                     p.Start();
+                    Tools.Track(p);
                     p.BeginOutputReadLine(); p.BeginErrorReadLine();
                     try { p.StandardInput.Write(json); p.StandardInput.Close(); } catch { }
-                    if (!p.WaitForExit(30000))
+                    bool ended;
+                    try { ended = p.WaitForExit(30000); } finally { Tools.Untrack(p); }
+                    if (!ended)
                     {
                         try { Process.Start(new ProcessStartInfo("taskkill.exe", "/T /F /PID " + p.Id) { CreateNoWindow = true, UseShellExecute = false }).WaitForExit(5000); } catch { }
                         output = "the hook took more than 30 seconds and was stopped";
                         return -1;
                     }
-                    p.WaitForExit();
+                    all.Rest();
                     lock (sb) output = Text.Cap(sb.ToString().Trim(), 4000);
                     return p.ExitCode;
                 }
@@ -174,7 +176,7 @@ namespace ReachCode
                     var body = Json.D("model", "reach-research-code", "messages", msgs, "stream", false, "temperature", 0.3);
                     if (!last) body["tools"] = tools;
                     var raw = App.Client.Request("POST", "/v1/chat/completions", Json.Write(body), 20 * 60 * 1000,
-                                                 new Dictionary<string, string> { { "Origin", App.Origin }, { "X-Conversation-Id", "code-agent-" + Json.Str(row, "id") } });
+                                                 new Dictionary<string, string> { { "Origin", App.Origin }, { "X-Conversation-Id", "code-agent-" + Json.Str(row, "id") } }, stopped);
                     var o = Json.Obj(raw);
                     var choices = o == null ? null : Json.Arr(o, "choices");
                     var msg = choices != null && choices.Count > 0 ? Json.Sub(choices[0] as Dictionary<string, object>, "message") : null;
@@ -206,7 +208,11 @@ namespace ReachCode
                 }
                 return Finish(row, sw, "done", ToolResult.Err("The helper agent stopped without a report."));
             }
-            catch (Exception e) { return Finish(row, sw, "failed", ToolResult.Err("The helper agent failed: " + e.Message)); }
+            catch (Exception e)
+            {
+                if (stopped()) return Finish(row, sw, "stopped", ToolResult.Err("The user stopped the helper agent."));
+                return Finish(row, sw, "failed", ToolResult.Err("The helper agent failed: " + e.Message));
+            }
             finally { agentLock.Release(); }
         }
 
@@ -232,7 +238,9 @@ namespace ReachCode
             {
                 switch (name)
                 {
-                    case "read_file": return Tools.ReadFile(args, project);
+                    case "read_file":
+                        var read = Tools.ReadFile(args, project);
+                        return read.Images.Count == 0 ? read : ToolResult.Err("A helper agent can't look at pictures. Mention in your report which picture should be looked at.");
                     case "list_dir": return Tools.ListDir(args, project);
                     case "glob": return Tools.Glob(args, project);
                     case "grep": return Tools.Grep(args, project);

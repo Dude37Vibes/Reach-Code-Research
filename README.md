@@ -91,6 +91,16 @@ Inside the containers, a few Python packages are installed from PyPI on first us
 - **Reach App:** `%LOCALAPPDATA%\Programs\ReachCode` (program) and `%APPDATA%\ReachCode`, `%LOCALAPPDATA%\ReachCode` (settings, sessions, checkpoints). Your sign-in to the server is stored encrypted for your Windows account.
 - Passwords are stored only as salted hashes. Reach's internal keys are created on first start, readable only by your Windows account, and never shown.
 
+## Getting a backup back
+
+Reach Server backs up accounts, chats, notebooks and settings every night to `backups\` in its data folder, one folder per day for 14 days. Keys and the model are not in it. To unpack one into a new folder and check it, open PowerShell in Reach's program folder and run, with your own paths:
+
+```powershell
+.\python\python.exe .\versions\<version>\app\reach_backup.py restore "<data folder>\backups\<date>" "D:\Reach restored"
+```
+
+This never writes over the data Reach is using. To go back to that state: stop Reach, rename `reach-data` and `notebook` in the data folder to keep them, copy the two restored folders in their place, copy the files with `key` or `secret` in their name from the old `reach-data`, and start Reach. Everyone signs in again.
+
 ## Uninstalling
 
 Windows Settings > Apps lists **Reach Server** and **Reach App**. Reach Server's uninstaller stops Reach and removes its program files, shortcuts and firewall rule, then asks separately whether to delete the downloaded models and your data (both kept unless you tick them). Docker Desktop and its Reach containers are left alone; remove Docker Desktop from Apps if you no longer need it.

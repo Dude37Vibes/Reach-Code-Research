@@ -39,6 +39,27 @@ namespace ReachShared
             public RefusedHostException(Uri u) : base("Reach refused to contact " + u.Host + (u.Scheme != "https" ? " without HTTPS" : "") + ": it isn't on Reach's list of download servers.") { Host = u.Host; }
         }
 
+        /// <summary>The server answered, with an error.</summary>
+        public class HttpException : Exception
+        {
+            public readonly int Code;
+            public HttpException(int code, string host) : base("HTTP " + code + " from " + host) { Code = code; }
+        }
+
+        class WrongFileException : IOException { public WrongFileException(string m) : base(m) { } }
+
+        /// <summary>What the user can do about a failed download.</summary>
+        static string Advice(Exception e)
+        {
+            if (e is WrongFileException) return "The file on the server isn't the one this version of Reach expects. Try again later, or get the newest installer.";
+            if (e is HttpException) return "The server answered with an error. Try again later; the part already downloaded is kept.";
+            int win32 = e is IOException && (e.HResult & 0xFFFF0000) == 0x80070000 ? e.HResult & 0xFFFF : 0;
+            if (win32 == 112 || win32 == 39) return "The drive is full. Free some space and try again; the part already downloaded is kept.";
+            if (win32 == 32 || win32 == 33) return "Another program has the file open. Close it, or restart the PC, and try again.";
+            if (e is UnauthorizedAccessException) return "Windows doesn't let Reach write there. Check the folder's permissions and any security program.";
+            return "Check the internet connection and try again; the part already downloaded is kept.";
+        }
+
         /// <summary>May this address be contacted? first is the address the download started from. Every source uses the
         /// exact host list, except Hugging Face: it hands downloads to servers that differ by region and change over
         /// time, so a download that started in the pinned repository there may be redirected to huggingface.co, *.huggingface.co or
@@ -81,7 +102,7 @@ namespace ReachShared
                     resp.Close();
                     continue;
                 }
-                if (code >= 400) { resp.Close(); throw new WebException("HTTP " + code + " from " + new Uri(url).Host); }
+                if (code >= 400) { resp.Close(); throw new HttpException(code, new Uri(url).Host); }
                 return resp;
             }
             throw new WebException("Too many redirects.");
@@ -158,6 +179,7 @@ namespace ReachShared
             var part = dest + ".part";
             Directory.CreateDirectory(Path.GetDirectoryName(dest));
             Exception last = null;
+            bool startedOver = false;
             for (int attempt = 1; attempt <= 3; attempt++)
             {
                 try
@@ -170,6 +192,7 @@ namespace ReachShared
                         {
                             bool resumed = resp.StatusCode == HttpStatusCode.PartialContent;
                             if (!resumed) have = 0;
+                            long whole = resp.ContentLength >= 0 ? have + resp.ContentLength : -1;
                             long total = size > 0 ? size : (resp.ContentLength > 0 ? resp.ContentLength + have : 0);
                             using (var src = resp.GetResponseStream())
                             using (var dst = new FileStream(part, resumed ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
@@ -182,6 +205,7 @@ namespace ReachShared
                                     if (progress != null) progress(have, total);
                                 }
                             }
+                            if (whole >= 0 && have != whole) throw new IOException("the download stopped early (" + have + " of " + whole + " bytes)");
                         }
                     }
                     if (size > 0 && new FileInfo(part).Length != size) throw new IOException("the download stopped early (" + new FileInfo(part).Length + " of " + size + " bytes)");
@@ -191,7 +215,7 @@ namespace ReachShared
                         if (got != sha256.ToLowerInvariant())
                         {
                             File.Delete(part);
-                            throw new IOException("the file's SHA-256 didn't match (got " + got.Substring(0, 12) + "..., expected " + sha256.Substring(0, 12) + "...)");
+                            throw new WrongFileException("the file's SHA-256 didn't match (got " + got.Substring(0, 12) + "..., expected " + sha256.Substring(0, 12) + "...)");
                         }
                     }
                     if (File.Exists(dest)) File.Delete(dest);
@@ -205,14 +229,17 @@ namespace ReachShared
                                           ", which isn't on Reach's list of download servers, so Reach refused it. This is a fault in Reach, not in your internet connection. " +
                                           "Please report it at https://github.com/" + Repo + "/issues with this server name: " + e.Host, e);
                 }
-                catch (Exception e)
+                catch (HttpException e)
                 {
                     last = e;
-                    if (attempt < 3) Thread.Sleep(attempt * 5000);
+                    // 416: the part on disk is as long as the file or longer, so it can't be resumed
+                    if (e.Code == 416 && !startedOver) { startedOver = true; File.Delete(part); attempt--; continue; }
                 }
+                catch (Exception e) { last = e; }
+                if (attempt < 3) cancel.WaitHandle.WaitOne(attempt * 5000);
+                cancel.ThrowIfCancellationRequested();
             }
-            throw new IOException("Couldn't download " + Path.GetFileName(dest) + " from " + new Uri(url).Host + ": " + last.Message +
-                                  ". Check the internet connection and try again; the part already downloaded is kept.", last);
+            throw new IOException("Couldn't download " + Path.GetFileName(dest) + " from " + new Uri(url).Host + ": " + last.Message.TrimEnd('.') + ". " + Advice(last), last);
         }
 
         public static int CompareVersions(string a, string b)

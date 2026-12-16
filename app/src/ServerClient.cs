@@ -141,7 +141,7 @@ namespace ReachCode
             try { File.Delete(AuthFile); } catch { }
         }
 
-        public string Request(string method, string path, string jsonBody, int timeoutMs, Dictionary<string, string> headers = null)
+        public string Request(string method, string path, string jsonBody, int timeoutMs, Dictionary<string, string> headers = null, Func<bool> stopped = null)
         {
             var r = Make(method, path, timeoutMs);
             if (headers != null) foreach (var kv in headers) r.Headers[kv.Key] = kv.Value;
@@ -151,6 +151,8 @@ namespace ReachCode
                 var b = Encoding.UTF8.GetBytes(jsonBody);
                 using (var s = r.GetRequestStream()) s.Write(b, 0, b.Length);
             }
+            // a long request ends as soon as the user presses Stop; the server then frees the model too
+            using (stopped == null ? null : new System.Threading.Timer(_ => { if (stopped()) r.Abort(); }, null, 250, 250))
             try
             {
                 using (var resp = (HttpWebResponse)r.GetResponse())

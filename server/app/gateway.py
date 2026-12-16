@@ -463,6 +463,9 @@ fact and next step with notebook_add the moment you find it. Work through the ne
 angles. When you have truly run out of useful things to try, reply with exactly: ALL DONE"""
 
 
+JOB_RETRIES, JOB_RETRY_WAIT = 10, 30
+
+
 class Job:
     def __init__(self, user, chat, chat_label, instructions, hours, ctx):
         self.id = time.strftime("%Y%m%d-%H%M%S")
@@ -503,6 +506,26 @@ class Job:
             f.write(f"# Research job {self.id}\n\nInstructions: {self.instructions}\n\n{self.summary()}\n\n## Log\n" +
                     "\n".join(self.events))
 
+    def ask(self, body):
+        """One request to the model. A job runs for hours, so an error (a restart, an update) is waited out; None when
+        the job was stopped or its time ran out meanwhile. A refused request (400) is the caller's to make smaller."""
+        tries = 0
+        while True:
+            try:
+                return upstream_json("POST", "/v1/chat/completions", body, timeout=3600, use="a research job", stop=lambda: self.stop_flag)
+            except JobStopped:
+                return None
+            except (OSError, http.client.HTTPException, UpstreamError, ValueError) as e:
+                if getattr(e, "status", 0) == 400 or tries >= JOB_RETRIES:
+                    raise
+                tries += 1
+                self.note(f"The model gave no answer ({str(e)[:150] or type(e).__name__}). Trying again in {JOB_RETRY_WAIT} s ({tries} of {JOB_RETRIES}).")
+            until = time.time() + JOB_RETRY_WAIT
+            while time.time() < until:
+                if self.stop_flag or time.time() >= self.deadline:
+                    return None
+                time.sleep(0.5)
+
     def _run(self):
         raw_cfg = nbcore.read_json(WEBUI_CONFIG, {})
         cfg = raw_cfg.get("ui_settings", raw_cfg)
@@ -512,13 +535,22 @@ class Job:
         task = (f"Background research job. Instructions from the user:\n{self.instructions}\n\n"
                 f"You may work for up to {self.hours} hours. Start by reading your notebook with notebook_read.")
         msgs = [{"role": "system", "content": system}, {"role": "user", "content": task}]
-        nudges = 0
+        nudges = refused = 0
         self.note("Started.")
         while not self.stop_flag and time.time() < self.deadline:
             try:
-                resp = upstream_json("POST", "/v1/chat/completions", {"messages": msgs, "tools": tools, "stream": False},
-                                     timeout=3600, use="a research job", stop=lambda: self.stop_flag)
-            except JobStopped:
+                resp = self.ask({"messages": msgs, "tools": tools, "stream": False})
+                refused = 0
+            except UpstreamError as e:
+                refused += 1
+                if refused > 1 or len(msgs) < 3:   # made smaller once already: something else is wrong
+                    raise
+                self.note(f"The model refused the request ({str(e)[:150]}).")
+                msgs = self.compact(system, task, compaction_prompt, msgs)
+                if msgs is None:
+                    break
+                continue
+            if resp is None:
                 break
             choice = resp["choices"][0]["message"]
             used = (resp.get("usage") or {}).get("prompt_tokens", 0)
@@ -548,24 +580,26 @@ class Job:
                 msgs.append({"role": "user", "content": "Keep going: check the next steps in your notebook and try new angles. "
                                                         "If truly nothing useful is left, reply with exactly: ALL DONE"})
             if used > CTX_LIMIT * 0.6:
-                self.compactions += 1
                 self.note(f"Compacting ({used} tokens).")
-                try:
-                  summ = upstream_json("POST", "/v1/chat/completions", {
-                    "messages": [{"role": "system", "content": "You summarize research sessions."},
-                                 {"role": "user", "content": compaction_prompt + "\n\n---\n" + transcript_text(msgs)[-200000:]}],
-                    "stream": False}, timeout=3600, use="a research job",
-                    stop=lambda: self.stop_flag)["choices"][0]["message"].get("content", "")
-                except JobStopped:
+                msgs = self.compact(system, task, compaction_prompt, msgs)
+                if msgs is None:
                     break
-                msgs = [{"role": "system", "content": system}, {"role": "user", "content": task},
-                        {"role": "user", "content": "Summary of the work so far (details are in your notebook):\n" + summ +
-                         "\n\nRead the notebook with notebook_read, then continue."}]
         if self.stop_flag:
             self.status = "stopped"
             self.note("Stopped by the user.")
         elif time.time() >= self.deadline:
             self.note("Time limit reached.")
+
+    def compact(self, system, task, compaction_prompt, msgs):
+        self.compactions += 1
+        resp = self.ask({"messages": [{"role": "system", "content": "You summarize research sessions."},
+                                      {"role": "user", "content": compaction_prompt + "\n\n---\n" + transcript_text(msgs)[-200000:]}],
+                         "stream": False})
+        if resp is None:
+            return None
+        return [{"role": "system", "content": system}, {"role": "user", "content": task},
+                {"role": "user", "content": "Summary of the work so far (details are in your notebook):\n" +
+                 (resp["choices"][0]["message"].get("content") or "") + "\n\nRead the notebook with notebook_read, then continue."}]
 
 
 # ============================ scheduled tasks ============================
@@ -580,6 +614,9 @@ SCHED_NOTE = """
 You are running a scheduled task the user set up earlier. Nobody is watching, so never stop to ask questions:
 decide sensibly and finish the task. Use tools as needed (search the web for anything current). End with the
 complete result the user wants to read, written for them; mention today's date where it matters."""
+SCHED_STEPS = 40
+SCHED_FINISH = ("This was the last step with tools. Write the complete result now from what you found so far, for the user to read; "
+                "say what you couldn't check.")
 SCHED_LOCK = threading.Lock()
 SCHED_RUNNING = {}
 
@@ -633,13 +670,19 @@ def run_scheduled_chat(user, task, cid):
     msgs = [{"role": "system", "content": system},
             {"role": "user", "content": f"Today is {time.strftime('%A %Y-%m-%d %H:%M')}. Scheduled task \"{task['name']}\":\n\n{task['prompt']}"}]
     used_tools = []
-    for _ in range(40):
-        body = {"messages": msgs, "tools": tools, "stream": False}
+    room = 0                      # about how many tokens the chat has now
+    for step in range(SCHED_STEPS + 1):
+        last = step == SCHED_STEPS or room > CTX_LIMIT * 0.6   # out of steps or nearly out of room: the answer, without tools
+        if last:
+            msgs.append({"role": "user", "content": SCHED_FINISH})
+        body = {"messages": msgs, "stream": False} if last else {"messages": msgs, "tools": tools, "stream": False}
         trim_tools(body, "chat")
         resp = upstream_json("POST", "/v1/chat/completions", body, timeout=3600, use=f"a scheduled task ({user})")
         choice = resp["choices"][0]["message"]
-        calls = choice.get("tool_calls") or []
+        calls = [] if last else choice.get("tool_calls") or []
         msgs.append({"role": "assistant", "content": choice.get("content") or "", **({"tool_calls": calls} if calls else {})})
+        usage = resp.get("usage") or {}
+        room = (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)
         if not calls:
             text = re.sub(r"(?s)<think>.*?</think>", "", choice.get("content") or "").strip()
             return text or "(The task ended without an answer.)", used_tools
@@ -650,9 +693,13 @@ def run_scheduled_chat(user, task, cid):
             except ValueError:
                 params = {}
             used_tools.append(fn.get("name", ""))
-            msgs.append({"role": "tool", "tool_call_id": c.get("id"),
-                         "content": tool_content(run_tool(user, cid, fn.get("name", ""), params))})
-    return "The task used its 40 steps without finishing. The last notes:\n\n" + (msgs[-1].get("content") or ""), used_tools
+            if room > CTX_LIMIT * 0.8:   # many results in one step: the answer needs room too
+                content = "Not run: there is no room left in this chat for another result."
+            else:
+                content = tool_content(run_tool(user, cid, fn.get("name", ""), params))
+            room += len(_text_of(content)) // 3 + (4000 * (len(content) - 1) if isinstance(content, list) else 0)
+            msgs.append({"role": "tool", "tool_call_id": c.get("id"), "content": content})
+    return "(The task ended without an answer.)", used_tools
 
 
 def run_scheduled(user, task):
@@ -687,6 +734,20 @@ def run_scheduled(user, task):
     except ValueError:
         pass
     reachdata.notice_add(user, f"Scheduled task \"{task['name']}\" " + ("finished." if status == "done" else status), f"/#/chat/{cid}")
+
+
+def clean_loop():
+    """Once a day: files attached to a chat that was never sent, or that a chat has its own copy of by now, and what is
+    left of deleted notebooks."""
+    while True:
+        try:
+            nbcore.empty_deleted()
+            for (name,) in store.q("select name from users"):
+                nbcore.clean_uploads(name, lambda f, name=name: store.q(
+                    "select 1 from convs where user=? and instr(data, ?) limit 1", (name, json.dumps(f, ensure_ascii=False)[1:-1]), one=True))
+        except Exception as e:  # noqa: BLE001
+            log("cleaning up:", type(e).__name__, e)
+        time.sleep(86400)
 
 
 def scheduler_loop():
@@ -916,7 +977,7 @@ def upstream_json(method, path, body=None, timeout=600, headers=None, use=None, 
             closer.end()
         conn.close()   # also on a timeout or an error, so the model server notices and frees the slot
     if r.status >= 400:
-        raise RuntimeError(f"{path} returned {r.status}: {data[:300]!r}")
+        raise UpstreamError(r.status, f"{path} returned {r.status}: {data[:300]!r}")
     out = json.loads(data)
     if capped:
         log_ceiling_hit(use or path, out)
@@ -925,6 +986,17 @@ def upstream_json(method, path, body=None, timeout=600, headers=None, use=None, 
 
 class JobStopped(Exception):
     pass
+
+
+class UpstreamLost(Exception):
+    """The model server's connection ended in the middle of an answer."""
+
+
+class UpstreamError(RuntimeError):
+    """The model server answered with an error."""
+    def __init__(self, status, text):
+        super().__init__(text)
+        self.status = status
 
 
 def slot_watchdog():
@@ -1213,18 +1285,24 @@ def answer_from_response(raw):
     return "".join(text), calls
 
 
-def context_snapshot(user, chat, first_text, make):
+def context_snapshot(user, chat, first_text, make, made_from=""):
     """The memory, skills and project block for a chat, saved in its notebook at the first request and sent unchanged
     for the rest of the chat, so it never changes the start of the request (update list 4, item D). It is made
-    again only after a compaction, recognised by a different first message (the conversation is re-read then anyway)."""
+    again only after a compaction, recognised by a different first message (the conversation is re-read then anyway),
+    and when made_from differs: the user took something out of memory, or put the chat in another project."""
     path = nbcore.nb_dir(user, chat)
     first = hashlib.sha256((first_text or "").encode("utf-8", "replace")).hexdigest()[:16]
     meta_path = os.path.join(path, "meta.json")
     meta = nbcore.read_json(meta_path, {})
-    if meta.get("context_first") == first and "context_snapshot" in meta:
+    same = meta.get("context_first") == first and "context_snapshot" in meta
+    if same and meta.get("context_from") == made_from:
         return meta["context_snapshot"]
     text = make()
-    if meta.get("context_first"):
+    if same:   # the notebook that came in after a compaction stays as it was
+        head = "The conversation was summarized to make room. This chat's notebook, "
+        if head in meta["context_snapshot"]:
+            text = (text + "\n\n" if text else "") + meta["context_snapshot"][meta["context_snapshot"].rindex(head):]
+    elif meta.get("context_first"):
         # F3: the conversation was summarized; put the notebook back so its leads and facts aren't lost
         try:
             nb = nbcore.render(path)
@@ -1235,7 +1313,7 @@ def context_snapshot(user, chat, first_text, make):
             log("notebook after compaction:", e)
     with nbcore._lock:
         meta = nbcore.read_json(meta_path, {})
-        meta["context_snapshot"], meta["context_first"] = text, first
+        meta["context_snapshot"], meta["context_first"], meta["context_from"] = text, first, made_from
         nbcore.write_json(meta_path, meta)
     return text
 
@@ -1250,13 +1328,14 @@ def run_tool(user, chat, name, params):
         params["_ctx"] = tool_ctx(user, chat)
         if name.startswith("memory_"):
             params["_ctx"]["untrusted"] = True     # background work reads the web: memories wait for the user
+    before = (nbcore.glance(depth.PROGRESS, {}).get("opened") or ()) if name in depth.LONG_RUNS else ()   # an earlier run's pages aren't this chat's
     try:
         res = upstream_json("POST", "/tools", {"tool": name, "params": params}, timeout=14400)
     except Exception as e:  # noqa: BLE001
         return f"Error: {e}"
     text = res.get("error") or res.get("plain_text_response") or json.dumps(res, ensure_ascii=False)
     try:
-        log_tool(user, chat, name, params, json.dumps(res))
+        log_tool(user, chat, name, params, json.dumps(res), before)
     except Exception:  # noqa: BLE001
         traceback.print_exc()
     return ("Error: " if "error" in res else "") + str(text)
@@ -1432,17 +1511,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self.route()
 
+    def send_response(self, code, message=None):
+        self._sent = True
+        super().send_response(code, message)
+
     def route(self):
+        """After an error the connection is always closed: part of an answer may be out, or part of the request unread,
+        and a browser that keeps such a connection waits forever for the rest."""
+        self._sent = False
         try:
             self._route()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):   # the browser left
+            self.close_connection = True
         except Exception as e:  # noqa: BLE001
+            self.close_connection = True
             traceback.print_exc()
-            try:
-                self.send_json({"error": str(e)}, 500)
-            except Exception:  # noqa: BLE001
-                pass
+            if not self._sent:
+                try:
+                    self.send_json({"error": str(e)}, 500)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _route(self):
         url = urllib.parse.urlsplit(self.path)
@@ -1599,7 +1687,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     msg = "The new passwords must match and be at least 8 characters."
                 else:
                     store.q("update users set pw=? where name=?", (hash_pw(f["new"]), user))
-                    msg = "Password changed."
+                    store.q("delete from sessions where user=? and token<>?", (user, self.session_token()))
+                    msg = "Password changed. Every other device has to sign in again."
             elif f.get("action") == "updates" and admin:
                 msg = "Update settings saved."
                 try:
@@ -1939,7 +2028,8 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                     p = reachdata.proj_for_chat(user, chat)
                     blocks = [reachdata.proj_block(user, p) if p else "", reachdata.mem_block(user), reachdata.skills_block(user)]
                     return "\n\n".join(b for b in blocks if b)
-                snap = context_snapshot(user, chat, first_text, make)
+                snap = context_snapshot(user, chat, first_text, make,
+                                        f"{reachdata.mem_load(user).get('rev', 0)} {(reachdata.proj_for_chat(user, chat) or {}).get('id', '')}")
                 if snap:
                     parts.append(snap)
                 return "\n\n".join(parts)
@@ -2013,9 +2103,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         except (ValueError, officeconv.ConvertError) as e:
             return self.send_json({"error": str(e)}, 422)
         folder = nbcore.nb_dir(user, chat if re.fullmatch(r"[A-Za-z0-9-]{8,80}", chat) else "_uploads")
-        os.makedirs(os.path.join(folder, "files"), exist_ok=True)
-        with open(nbcore.file_path(folder, fname), "wb") as f:
-            f.write(data)
+        fname = nbcore.keep_file(folder, fname, data)   # another file of that name stays, this one gets a number
         head = (f"[Attached file {fname}, converted to text. The original is saved as \"{fname}\": to calculate with it or "
                 f"change it, pass \"{fname}\" in code_run's \"files\".]\n\n")
         return self.send_json({"name": fname, "markdown": head + md})
@@ -2178,6 +2266,21 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             return self.send_json(busy_status(self.session_token(), (query.get("client") or ["chat"])[0]))
         if sub.startswith("code/"):
             return self.code_api(user, sub[len("code/"):], query)
+        if sub in ("notebooks/of", "notebooks/delete") and self.command == "POST":
+            ids = [str(i) for i in (json.loads(self.body() or b"{}").get("ids") or [])][:2000]
+            job = running_job()
+            busy = {job.chat} if job else set()
+            if sub == "notebooks/of":   # which of these chats have a notebook of their own that can go with them
+                return self.send_json({"ids": [i for i in ids if nbcore.own_notebook(user, i) and i not in busy]})
+            # only ever sent by a click on "Delete notebook" (reach.js); a chat's own deletion never comes here
+            gone, kept = [], []
+            for i in ids:
+                try:
+                    (gone if i not in busy and nbcore.delete_notebook(user, i) else kept).append(i)
+                except OSError as e:
+                    log("notebook not deleted:", type(e).__name__, e.strerror)
+                    kept.append(i)
+            return self.send_json({"deleted": gone, "kept": kept})
         if sub == "notebook-id":
             return self.send_json({"exists": os.path.isdir(nbcore.nb_dir(user, (query.get("chat") or [""])[0]))})
         return self.send_json({"error": "unknown"}, 404)
@@ -2577,16 +2680,22 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             return self.send_html(page("Reach is starting", "<p>The model is still loading (or stopped). Wait a moment and refresh.</p>"), 502)
         ctype = r.getheader("Content-Type", "")
         is_index = self.command == "GET" and "text/html" in ctype and url.path in ("/", "/index.html")
+
+        def upstream(read, *a):
+            try:
+                return read(*a)
+            except (OSError, http.client.HTTPException) as e:
+                raise UpstreamLost(f"{type(e).__name__} {e}") from None
         logging = tool and (tool in SEARCH_TOOLS or tool in OPEN_TOOLS or tool in depth.LONG_RUNS or tool.startswith("browser_browser_"))
         try:
             if is_index:
-                raw = r.read()
+                raw = upstream(r.read)
                 if (r.getheader("Content-Encoding") or "").lower() == "gzip":
                     import gzip
                     raw = gzip.decompress(raw)
                 return self.send_bytes(r.status, self.page_index(raw), ctype)
             if self._depth:
-                raw = r.read()
+                raw = upstream(r.read)
                 unread = tool in depth.PAGES and (r.status != 200 or citecheck.failed(raw.decode("utf-8", "replace")))
                 note, self._depth = depth.after(self._depth, unread), None
                 try:
@@ -2605,7 +2714,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 return self.send_bytes(r.status, out, ctype)
             ctx = getattr(self, "_check_ctx", None)
             if ctx and r.status == 200 and "json" in ctype and not (r.getheader("Content-Encoding") or ""):
-                raw = r.read()
+                raw = upstream(r.read)
                 try:
                     j = json.loads(raw)
                     msg = j["choices"][0]["message"]
@@ -2645,13 +2754,10 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 known = citecheck.Sources(nbcore.nb_dir(ctx[0], ctx[1]), ctx[2], _text_of)
                 marks = citecheck.Stream(known, log) if known.web else None
             while True:
-                try:
-                    chunk = r.read1(65536) if hasattr(r, "read1") else r.read(65536)
-                except (OSError, http.client.HTTPException):
-                    if closer and closer.fired:
-                        return
-                    raise
+                chunk = upstream(r.read1, 65536)
                 if not chunk:
+                    if r.length:   # it had promised more
+                        raise UpstreamLost("the answer ended early")
                     break
                 if use and not use.active and (b"data:" in chunk or not chunk.lstrip().startswith(b":")):
                     use.active = True  # keep-alive pings (": ping") come while still queued; real data means it started
@@ -2718,6 +2824,14 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                     log_tool(user, chat, tool, params, raw)
                 except Exception:  # noqa: BLE001
                     traceback.print_exc()
+        except UpstreamLost as e:
+            self.close_connection = True   # an answer that was begun ends here, so the chat shows an error and doesn't wait
+            if closer and closer.fired:
+                return None
+            log("the model server broke off during", url.path, "-", e)
+            if not self._sent:
+                said = "The model server stopped while it was answering. Try again in a moment."
+                return self.send_json({"error": said if url.path == "/tools" else {"code": 502, "message": said, "type": "server_error"}}, 502)
         finally:
             if closer:
                 closer.end()
@@ -2760,6 +2874,8 @@ def check_password_again(user, pw):
 
 def main():
     srv = Server(LISTEN, Handler)
+    store.q("delete from sessions where expires<?", (time.time(),))
+    threading.Thread(target=clean_loop, daemon=True, name="clean").start()
     if True:   # read by reach-server.ps1 stop (each install has its own data folder)
         with open(os.path.join(DATA, "gateway.pid"), "w", encoding="utf-8") as f:
             f.write(str(os.getpid()))

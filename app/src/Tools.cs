@@ -96,7 +96,11 @@ namespace ReachCode
             if (info.Length > 8 * 1024 * 1024) return ToolResult.Err("The picture is too large (over 8 MB).");
             var mime = ext == ".jpg" || ext == ".jpeg" ? "image/jpeg" : ext == ".gif" ? "image/gif" : ext == ".bmp" ? "image/bmp" : "image/png";
             var r = ToolResult.Ok("Picture " + path + " (" + info.Length.ToString("N0") + " bytes) is attached.");
-            r.Images.Add("data:" + mime + ";base64," + Convert.ToBase64String(File.ReadAllBytes(path)));
+            var bytes = File.ReadAllBytes(path);
+            if (ext == ".bmp")   // the chat page doesn't take this kind
+                using (var bmp = new System.Drawing.Bitmap(path))
+                using (var ms = new MemoryStream()) { bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Png); bytes = ms.ToArray(); mime = "image/png"; }
+            r.Images.Add("data:" + mime + ";base64," + Convert.ToBase64String(bytes));
             return r;
         }
 
@@ -128,6 +132,7 @@ namespace ReachCode
             var oldText = Json.Str(a, "old_text", "");
             var newText = Json.Str(a, "new_text", "");
             bool all = Json.Bool(a, "replace_all", false);
+            bool asGiven = oldText.Contains("\r\n");   // it names the line ends itself, so new_text's are meant too
             if (oldText.Length == 0) return ToolResult.Err("old_text is empty. Give the exact text to replace.");
             bool crlf; Encoding enc;
             var text = Text.ReadText(path, out enc, out crlf);
@@ -139,15 +144,16 @@ namespace ReachCode
                 var c2 = Count(text, o2);
                 if (c2 > 0) { oldText = o2; count = c2; if (!newText.Contains("\r\n")) newText = newText.Replace("\n", "\r\n"); }
             }
+            int idx = text.IndexOf(oldText, StringComparison.Ordinal);
             if (count == 0 && !all)
             {
                 // forgiving edit (update list 4, B9.1): match line by line ignoring trailing spaces, then indentation
-                string fixedOld, fixedNew;
-                if (LooseMatch(text, oldText, newText, crlf, out fixedOld, out fixedNew)) { oldText = fixedOld; newText = fixedNew; count = 1; }
+                string fixedOld, fixedNew; int at;
+                if (LooseMatch(text, oldText, newText, out fixedOld, out fixedNew, out at)) { oldText = fixedOld; newText = fixedNew; idx = at; count = 1; }
             }
-            int idx = text.IndexOf(oldText, StringComparison.Ordinal);
             if (count == 0)
                 return ToolResult.Err("old_text was not found in " + path + ", even ignoring spaces and indentation." + Nearest(text, oldText));
+            if (!asGiven) newText = FileEnds(text, newText);
             if (count > 1 && !all) return ToolResult.Err("old_text appears " + count + " times in " + path + ". Add more surrounding lines so it is unique, or set replace_all to true.");
             cp.Before(path);
             var result = all ? text.Replace(oldText, newText) : text.Substring(0, idx) + newText + text.Substring(idx + oldText.Length);
@@ -160,14 +166,14 @@ namespace ReachCode
         }
 
         /// <summary>Finds old_text in the file comparing lines without trailing spaces, then also without leading
-        /// indentation. Only a single match counts. Returns the file's exact text for that region, and new_text
-        /// re-indented by the same difference when only indentation was off.</summary>
-        static bool LooseMatch(string text, string oldText, string newText, bool crlf, out string exactOld, out string adjustedNew)
+        /// indentation. Only a single match counts. Returns the file's exact text for that region and where it starts, and
+        /// new_text re-indented by the same difference when only indentation was off.</summary>
+        static bool LooseMatch(string text, string oldText, string newText, out string exactOld, out string adjustedNew, out int at)
         {
-            exactOld = null; adjustedNew = newText;
-            var nl = crlf ? "\r\n" : "\n";
-            var fileLines = text.Replace("\r\n", "\n").Split('\n');
-            var oldLines = oldText.Replace("\r\n", "\n").Trim('\n').Split('\n');
+            exactOld = null; adjustedNew = newText; at = -1;
+            var fileLines = text.Split('\n');   // a line may keep its \r: both comparisons ignore it
+            var plainOld = oldText.Replace("\r\n", "\n");
+            var oldLines = plainOld.Trim('\n').Split('\n');
             if (oldLines.Length == 0 || oldLines.All(l => l.Trim().Length == 0)) return false;
             for (int pass = 0; pass < 2; pass++)
             {
@@ -182,8 +188,14 @@ namespace ReachCode
                 }
                 if (hits != 1) { if (hits > 1) return false; continue; }
                 var region = fileLines.Skip(found).Take(want.Length).ToArray();
-                exactOld = string.Join(nl, region);
-                var newLines = newText.Replace("\r\n", "\n").Split('\n');
+                at = fileLines.Take(found).Sum(l => l.Length + 1);
+                exactOld = string.Join("\n", region);
+                if (exactOld.EndsWith("\r")) exactOld = exactOld.Substring(0, exactOld.Length - 1);
+                // line ends around old_text were left out of the comparison, so new_text's own go too
+                var plainNew = newText.Replace("\r\n", "\n");
+                for (int i = plainOld.Length - plainOld.TrimStart('\n').Length; i > 0 && plainNew.StartsWith("\n"); i--) plainNew = plainNew.Substring(1);
+                for (int i = plainOld.Length - plainOld.TrimEnd('\n').Length; i > 0 && plainNew.EndsWith("\n"); i--) plainNew = plainNew.Substring(0, plainNew.Length - 1);
+                var newLines = plainNew.Split('\n');
                 if (pass == 1)
                 {
                     // shift new_text's indentation by the difference between the file and what the model wrote
@@ -192,10 +204,16 @@ namespace ReachCode
                     newLines = newLines.Select(l => l.Trim().Length == 0 ? l
                         : l.StartsWith(modelIndent) ? fileIndent + l.Substring(modelIndent.Length) : fileIndent + l.TrimStart()).ToArray();
                 }
-                adjustedNew = string.Join(nl, newLines);
-                return text.IndexOf(exactOld, StringComparison.Ordinal) >= 0;
+                adjustedNew = string.Join("\n", newLines);
+                return true;
             }
             return false;
+        }
+
+        /// <summary>Text to put into a file, with the line ends most of that file has.</summary>
+        internal static string FileEnds(string file, string s)
+        {
+            return Count(file, "\r\n") * 2 > Count(file, "\n") ? s.Replace("\r\n", "\n").Replace("\n", "\r\n") : s;
         }
 
         static string Indent(string line) { int n = 0; while (n < line.Length && (line[n] == ' ' || line[n] == '\t')) n++; return line.Substring(0, n); }
@@ -354,7 +372,8 @@ namespace ReachCode
         {
             var root = Resolve(Json.Str(a, "path", "."), project);
             Regex rx;
-            try { rx = new Regex(Json.Str(a, "pattern", ""), (Json.Bool(a, "ignore_case", false) ? RegexOptions.IgnoreCase : 0) | RegexOptions.Multiline, TimeSpan.FromSeconds(2)); }
+            // line ends are made the same before matching, so $ works in files with Windows line ends too
+            try { rx = new Regex(Json.Str(a, "pattern", "").Replace("\\r\\n", "\\n"), (Json.Bool(a, "ignore_case", false) ? RegexOptions.IgnoreCase : 0) | RegexOptions.Multiline, TimeSpan.FromSeconds(2)); }
             catch (Exception e) { return ToolResult.Err("Bad regular expression: " + e.Message); }
             var globPat = Json.Str(a, "glob");
             Regex g = string.IsNullOrEmpty(globPat) ? null : GlobToRegex(globPat.Contains("/") ? globPat : "**/" + globPat);
@@ -369,7 +388,7 @@ namespace ReachCode
                 FileInfo fi;
                 try { fi = new FileInfo(f); if (fi.Length > 3 * 1024 * 1024) continue; } catch { continue; }
                 string text;
-                try { var bytes = File.ReadAllBytes(f); if (Text.LooksBinary(bytes)) continue; text = Encoding.UTF8.GetString(bytes); } catch { continue; }
+                try { var bytes = File.ReadAllBytes(f); if (Text.LooksBinary(bytes)) continue; text = Text.Detect(bytes).GetString(bytes).TrimStart('\uFEFF').Replace("\r\n", "\n"); } catch { continue; }
                 MatchCollection ms;
                 try { ms = rx.Matches(text); if (ms.Count == 0) continue; } catch (RegexMatchTimeoutException) { continue; }
                 filesHit++;
@@ -430,6 +449,34 @@ namespace ReachCode
             }, RegexOptions.Singleline);
         }
 
+        /// <summary>What a started program writes, until both its streams end. They end later than the program itself when it
+        /// left another one running that holds them, so waiting for the end has a limit.</summary>
+        public class Output
+        {
+            readonly CountdownEvent open = new CountdownEvent(2);
+            public Output(Process p, Action<string> line)
+            {
+                DataReceivedEventHandler h = (s, e) => { if (e.Data != null) line(e.Data); else try { open.Signal(); } catch { } };
+                p.OutputDataReceived += h;
+                p.ErrorDataReceived += h;
+            }
+            /// <summary>After the program ended: waits up to 2 seconds for the rest of its output. False when something still holds it.</summary>
+            public bool Rest(Func<bool> cancelled = null)
+            {
+                for (int i = 0; i < 20; i++)
+                {
+                    if (open.Wait(100)) return true;
+                    if (cancelled != null && cancelled()) break;
+                }
+                return false;
+            }
+        }
+
+        // Programs a tool is waiting for, so that closing the app ends them too.
+        static readonly ConcurrentDictionary<Process, bool> Waiting = new ConcurrentDictionary<Process, bool>();
+        public static void Track(Process p) { Waiting[p] = true; }
+        public static void Untrack(Process p) { bool b; Waiting.TryRemove(p, out b); }
+
         public static void KillTree(Process p)
         {
             try
@@ -450,9 +497,7 @@ namespace ReachCode
             var p = new Process { StartInfo = Ps(command, cwd) };
             var outp = new StringBuilder();
             object l = new object();
-            DataReceivedEventHandler h = (s, e) => { if (e.Data == null) return; lock (l) { if (outp.Length < 2000000) outp.Append(e.Data).Append('\n'); } if (onOutput != null) onOutput(e.Data + "\n"); };
-            p.OutputDataReceived += h;
-            p.ErrorDataReceived += h;
+            var all = new Output(p, d => { lock (l) { if (outp.Length < 2000000) outp.Append(d).Append('\n'); } if (onOutput != null) onOutput(d + "\n"); });
             p.Start();
             p.StandardInput.Close();
             p.BeginOutputReadLine();
@@ -471,18 +516,24 @@ namespace ReachCode
 
             int timeout = Math.Max(1, Math.Min(600, Json.Int(a, "timeout_seconds", 120)));
             var sw = Stopwatch.StartNew();
-            bool timedOut = false, stopped = false;
-            while (!p.WaitForExit(200))
+            bool timedOut = false, stopped = false, held = false;
+            Track(p);
+            try
             {
-                if (cancelled()) { stopped = true; break; }
-                if (sw.Elapsed.TotalSeconds > timeout) { timedOut = true; break; }
+                while (!p.WaitForExit(200))
+                {
+                    if (cancelled()) { stopped = true; break; }
+                    if (sw.Elapsed.TotalSeconds > timeout) { timedOut = true; break; }
+                }
+                if (timedOut || stopped) KillTree(p);
+                else held = !all.Rest(cancelled);
             }
-            if (timedOut || stopped) KillTree(p);
-            else p.WaitForExit();
+            finally { Untrack(p); }
             string text;
             lock (l) text = CleanClixml(outp.ToString());
             var head = timedOut ? "Stopped after " + timeout + " seconds (time limit). For long-running commands use background: true.\n"
                      : stopped ? "Stopped by the user.\n" : "Exit code " + p.ExitCode + "\n";
+            if (held) head += "(A program this command started is still running; what it writes from now on is not shown.)\n";
             var r = ToolResult.Ok(head + (text.Length == 0 ? "(no output)" : HeadTail(text)));
             r.IsError = timedOut || stopped || (!p.HasExited ? false : p.ExitCode != 0);
             r.Display = Json.D("kind", "command", "command", command, "output", Text.Cap(text, 60000), "exit", timedOut || stopped ? -1 : p.ExitCode);
@@ -511,6 +562,7 @@ namespace ReachCode
         {
             foreach (var bc in Background.Values) KillTree(bc.P);
             Background.Clear();
+            foreach (var p in Waiting.Keys) KillTree(p);
         }
 
         // ---------------- notebook (.reach\notebook.md in the project) ----------------
@@ -619,6 +671,7 @@ namespace ReachCode
 
         // The list of changes sits beside their backups, for after a restart.
         string ListFile { get { return Path.Combine(Paths.Checkpoints, SessionId, "changes.json"); } }
+        public bool Saved { get { return File.Exists(ListFile); } }
         public void Save()
         {
             try { lock (Changes) File.WriteAllText(Path.Combine(Dir, "changes.json"), Json.Write(Json.D("changes", Changes))); }

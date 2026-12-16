@@ -5,18 +5,19 @@
 #   reach-server.ps1 stop            stop everything cleanly
 #   reach-server.ps1 status          one line per part
 #   reach-server.ps1 setup-docker    download the research tools' pinned images and build the code sandbox
+#   reach-server.ps1 renew-docker    the same for the parts that this version of Reach changed (start runs it by itself)
 #   reach-server.ps1 check-model     load the model once on a spare port, ask it one short question, stop it
 #                                    (prints MODEL OK when it answered); the installer runs this
 # Installed layout: <program>\versions\<x.y.z>\ holds this file and the rest of one Reach version; <program>\llama and
 # <program>\python are shared by all versions; <program>\reach-server.json (written by the installer) names the data
 # folder. Run from a source folder, the program folder is this folder and REACH_DATA names the data folder.
-param([Parameter(Position = 0)][ValidateSet('start', 'stop', 'status', 'setup-docker', 'check-model')][string]$Action = 'status', [switch]$Open)
+param([Parameter(Position = 0)][ValidateSet('start', 'stop', 'status', 'setup-docker', 'renew-docker', 'check-model')][string]$Action = 'status', [switch]$Open)
 $ErrorActionPreference = 'Stop'
 $Ver = $PSScriptRoot
 $Home_ = if ((Split-Path -Leaf (Split-Path -Parent $Ver)) -eq 'versions') { Split-Path -Parent (Split-Path -Parent $Ver) } else { $Ver }
 $cfgFile = Join-Path $Home_ 'reach-server.json'
 $Data = $env:REACH_DATA
-if (-not $Data -and (Test-Path $cfgFile)) { $Data = (Get-Content $cfgFile -Raw | ConvertFrom-Json).data }
+if (-not $Data -and (Test-Path $cfgFile)) { $Data = (Get-Content $cfgFile -Raw -Encoding UTF8 | ConvertFrom-Json).data }
 if (-not $Data) { $Data = Join-Path $env:ProgramData 'Reach' }
 $App = Join-Path $Ver 'app'
 $RD = Join-Path $Data 'reach-data'
@@ -264,6 +265,32 @@ function Set-DockerEnv {
     $env:LDR_LLM_LLAMACPP_API_KEY = (Get-Content (Join-Path $RD 'service-key.txt') -Raw).Trim()
 }
 
+$Sandbox = if ($env:REACH_SANDBOX_IMAGE) { $env:REACH_SANDBOX_IMAGE } else { 'reach-sandbox:1' }   # the variable is for tests
+# The fingerprint of the sandbox files up to 1.6.8. Images built before 1.6.8 carry none, and were all made from these files.
+$FirstSandbox = '76d42d02173453c4be427a9c4569b37afc8f984be9a652804a7059cb1e557fba'
+function Get-StaleImages {
+    # the pinned browser when it isn't on this PC, and the code sandbox when it was built from other files than this version's
+    $stale = @()
+    $pw = (Get-Content (Join-Path $Ver 'externals.json') -Raw -Encoding UTF8 | ConvertFrom-Json).images.'playwright-mcp'
+    if ($null -eq (Invoke-Docker @('image', 'inspect', $pw, '--format', '{{.Id}}') 30)) { $stale += $pw }
+    $hash = & (Join-Path $Ver 'build-sandbox.ps1') -HashOnly
+    $labels = Invoke-Docker @('image', 'inspect', $Sandbox, '--format', '{{json .Config.Labels}}') 30
+    $made = if ($null -eq $labels) { '' } elseif ("$labels" -match '"reach\.sandbox":"([0-9a-f]+)"') { $Matches[1] } else { $FirstSandbox }
+    if ($made -ne $hash) { $stale += 'sandbox' }
+    return , $stale
+}
+
+# ---------------------------------------------------------------- renew-docker
+if ($Action -eq 'renew-docker') {
+    foreach ($s in (Get-StaleImages)) {
+        Write-Log "renewing $s"
+        if ($s -eq 'sandbox') { & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Ver 'build-sandbox.ps1') -Tag $Sandbox; $ok = $LASTEXITCODE -eq 0 }
+        else { $ok = $null -ne (Invoke-Docker @('pull', $s) 3600) }
+        Write-Log $(if ($ok) { "renewed $s" } else { "could not renew $s; the next start tries again" })
+    }
+    exit 0
+}
+
 # ---------------------------------------------------------------- setup-docker
 if ($Action -eq 'setup-docker') {
     if (-not $Docker) { Write-Host 'Docker Desktop is not installed (or research.docker = off in server.ini).'; exit 1 }
@@ -279,7 +306,7 @@ if ($Action -eq 'setup-docker') {
     $ok = $true
     Write-Host 'Downloading the research tools (Local Deep Research and SearXNG)...'
     if ($null -eq (Invoke-Docker @('compose', '-p', $Project, '-f', (Join-Path $Ver 'research\docker-compose.yml'), 'pull') 3600)) { Write-Host 'That download failed.'; $ok = $false }
-    $pw = (Get-Content (Join-Path $Ver 'externals.json') -Raw | ConvertFrom-Json).images.'playwright-mcp'
+    $pw = (Get-Content (Join-Path $Ver 'externals.json') -Raw -Encoding UTF8 | ConvertFrom-Json).images.'playwright-mcp'
     Write-Host 'Downloading the browser (Playwright)...'
     if ($null -eq (Invoke-Docker @('pull', $pw) 3600)) { Write-Host 'That download failed.'; $ok = $false }
     Write-Host 'Building the code sandbox...'
@@ -366,10 +393,14 @@ if ($dockerUp) {
     $deadline = (Get-Date).AddMinutes(2)
     while ((Get-Date) -lt $deadline -and $null -eq (Invoke-Docker @('exec', $Ldr, 'true') 15)) { Start-Sleep 3 }
     $env:REACH_SEARXNG_SECRET = $null
+    if ((Get-StaleImages).Count) {
+        Write-Host 'The code sandbox or the browser is missing or from another version. It is prepared in the background; until then an older one is used if there is one.'
+        Start-Process powershell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" renew-docker" -WindowStyle Hidden
+    }
 }
 
 # the tool servers the model can use: all of them with Docker, the ones that don't need it without
-$tpl = Get-Content (Join-Path $Ver 'templates\mcp.template.json') -Raw | ConvertFrom-Json
+$tpl = Get-Content (Join-Path $Ver 'templates\mcp.template.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $servers = [ordered]@{}
 foreach ($p in $tpl.mcpServers.PSObject.Properties) {
     $s = $p.Value
@@ -400,8 +431,17 @@ $ip = (Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object { $_.
 while (-not (Test-Path $Flag)) {
     $p = Start-Fitted $ModelPort $mcp ''
     if (-not $p) { if (-not (Test-Path $Flag)) { $Lock.Close(); Read-Host 'Press Enter to close' }; break }
-    Write-Host "Reach is ready: http://localhost:$GatewayPort on this PC$(if ($ip) { ", or http://$($ip):$GatewayPort on other devices at home" })."
-    if ($Open -and -not $opened) { Start-Process "http://localhost:$GatewayPort/"; $opened = $true }
+    # the gateway was started a while ago: it answers by now, or something is wrong with it
+    $up = $false
+    for ($i = 0; $i -lt 15 -and -not $up -and -not (Test-Path $Flag); $i++) { $up = Test-Url "http://127.0.0.1:$GatewayPort/reach/api/health"; if (-not $up) { Start-Sleep 2 } }
+    if (-not $up -and -not (Test-Path $Flag)) {
+        Write-Host "Reach's page on port $GatewayPort did not start. The end of its log ($RD\gateway.log):" -ForegroundColor Red
+        Get-Content "$RD\gateway.log" -Tail 15 -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $_" }
+        Write-Host 'Close this window and start Reach again. If it happens again, run the Reach Server installer and choose Repair.'
+        Write-Log 'the gateway does not answer'
+    }
+    else { Write-Host "Reach is ready: http://localhost:$GatewayPort on this PC$(if ($ip) { ", or http://$($ip):$GatewayPort on other devices at home" })." }
+    if ($up -and $Open -and -not $opened) { Start-Process "http://localhost:$GatewayPort/"; $opened = $true }
     $t0 = Get-Date
     $p.WaitForExit()
     Remove-Item $ModelPid -ErrorAction SilentlyContinue

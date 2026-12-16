@@ -4,8 +4,11 @@ Each run makes one dated folder under the backups folder (<data>\\backups unless
 14 days:
   reach.db          VACUUM INTO copy, with the sessions table emptied (sign-in tokens are never copied)
   reach-data.zip    <data>\\reach-data without reach.db and without keys, passwords or tokens (EXCLUDED below)
+  server.ini        the settings, with the values of keys left out
   notebook.zip      <data>\\notebook
-  manifest.json     row counts per table and the file list of each zip, for the restore check
+  manifest.json     row counts per table, the file list of each zip, what was left out and what could not be read
+
+To look into a backup or get something back: python reach_backup.py restore <dated folder> <new empty folder>
 
 When: once a day at a quiet moment from 03:30, never while an answer is in progress. If the last good backup is
 more than 24 hours old (the PC was off at night), at the next quiet moment after start. If the backup folder's
@@ -15,6 +18,7 @@ import datetime
 import fnmatch
 import json
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -28,16 +32,35 @@ STATUS = os.path.join(DATA, "backup-status.json")
 KEEP_DAYS = 14
 QUIET_FROM = (3, 30)
 MAX_AGE_H = 24
-# never put into a zip (they stay only on C:): keys, passwords, tokens, signing key, test-account notes, flags
+# Files directly in reach-data that never go into a zip: keys, passwords, tokens, flags. In the folders below it are the
+# accounts' own files, and those are kept whatever they are called.
 EXCLUDED = ["reach.db", "reach.db-*", "*key*", "*.key", "*password*", "*passwd*", "*.pw", "*token*", "*secret*",
             "test-account*", "*.flag", "*.pid"]
+REBUILT = ["index.db", "index.db-*", "meaning.db", "meaning.db-*"]      # search indexes, made again from the rest
 EMPTIED_TABLES = ["sessions"]
 LOCK = threading.Lock()
 
 
 def _excluded(rel):
-    name = os.path.basename(rel).lower()
-    return any(fnmatch.fnmatch(name, p) for p in EXCLUDED)
+    return os.path.dirname(rel) == "" and any(fnmatch.fnmatch(rel.lower(), p) for p in EXCLUDED)
+
+
+def _rebuilt(rel):
+    return os.path.dirname(rel) == "" and any(fnmatch.fnmatch(rel.lower(), p) for p in REBUILT)
+
+
+def _settings(dest):
+    """server.ini without the values of keys, passwords and the like."""
+    try:
+        with open(os.path.join(paths.SETTINGS, "server.ini"), "rb") as f:
+            lines = f.read().decode("utf-8", "surrogateescape").splitlines(keepends=True)
+    except FileNotFoundError:
+        return False
+    with open(dest, "wb") as f:
+        for line in lines:
+            m = re.match(r"(\s*[;#]?\s*[\w.-]*(?:key|token|secret|passw|pwd)[\w.-]*\s*[=:]).*?(\r?\n?)$", line, re.I | re.S)
+            f.write((m.group(1) + m.group(2) if m else line).encode("utf-8", "surrogateescape"))
+    return True
 
 
 def status():
@@ -66,20 +89,25 @@ def _counts(db_path):
         c.close()
 
 
-def _zip(src, dest_zip, skip_excluded):
-    files = []
+def _zip(src, dest_zip, left_out, failed):
+    """Zips a folder; names left out on purpose and files that could not be read are added to the two lists."""
+    files, top = [], os.path.basename(src)
     with zipfile.ZipFile(dest_zip, "w", zipfile.ZIP_DEFLATED) as z:
         for root, _, names in os.walk(src):
             for n in names:
                 full = os.path.join(root, n)
                 rel = os.path.relpath(full, src)
-                if skip_excluded and _excluded(rel):
+                if _rebuilt(rel):
+                    continue
+                if src == DATA and _excluded(rel):
+                    left_out.append(f"{top}/{rel}")
                     continue
                 try:
                     z.write(full, rel)
                     files.append(rel.replace("\\", "/"))
-                except OSError:                              # a file in use or just removed: leave it out
-                    pass
+                except (OSError, ValueError) as e:
+                    if os.path.exists(full):                 # else it was removed just now
+                        failed.append(f"{top}/{rel}".replace("\\", "/") + f" ({type(e).__name__})")
     return sorted(files)
 
 
@@ -112,10 +140,12 @@ def run(log=print, reason="nightly"):
                 c.execute("VACUUM")                           # the emptied rows don't linger in free pages
             finally:
                 c.close()
+            left_out, failed = [], []
             man = {"made": time.strftime("%Y-%m-%d %H:%M:%S"), "reason": reason, "counts": _counts(db_copy),
                    "emptied_tables": EMPTIED_TABLES, "excluded_from_reach_data": EXCLUDED,
-                   "reach_data": _zip(DATA, os.path.join(work, "reach-data.zip"), True),
-                   "notebook": _zip(NOTEBOOK, os.path.join(work, "notebook.zip"), False) if os.path.isdir(NOTEBOOK) else []}
+                   "reach_data": _zip(DATA, os.path.join(work, "reach-data.zip"), left_out, failed),
+                   "notebook": _zip(NOTEBOOK, os.path.join(work, "notebook.zip"), left_out, failed) if os.path.isdir(NOTEBOOK) else [],
+                   "settings": _settings(os.path.join(work, "server.ini")), "left_out": left_out, "could_not_read": failed}
             with open(os.path.join(work, "manifest.json"), "w", encoding="utf-8") as f:
                 json.dump(man, f, indent=1)
             if os.path.exists(folder):                       # a second run the same day replaces the first
@@ -125,8 +155,11 @@ def run(log=print, reason="nightly"):
             secs = time.time() - t0
             size = sum(os.path.getsize(os.path.join(folder, n)) for n in os.listdir(folder))
             log(f"backup: {folder} ({size // 1024} KB, {secs:.1f} s, {reason})")
+            missed = f"; {len(failed)} file(s) could not be read: {', '.join(failed[:3])}{' and others' if len(failed) > 3 else ''}" if failed else ""
+            if missed:
+                log("backup: not complete" + missed)
             _set_status(last_try=man["made"], last_ok=True, last_good=man["made"], last_good_epoch=time.time(),
-                        folder=folder, message=f"{size // 1024} KB in {secs:.1f} s")
+                        folder=folder, message=f"{size // 1024} KB in {secs:.1f} s{missed}")
             return folder
         except Exception as e:  # noqa: BLE001
             shutil.rmtree(work, ignore_errors=True)
@@ -149,16 +182,23 @@ def _prune(log):
 
 
 def restore_to(folder, dest):
-    """Unpack the backup in `folder` into `dest` (which must not be live data) and check it. Returns a list of
-    problems (empty = good)."""
-    live = {os.path.normcase(os.path.abspath(p)) for p in (DATA, NOTEBOOK)}
-    if os.path.normcase(os.path.abspath(dest)) in live:
-        raise ValueError("restore_to never writes over live data; name another folder")
+    """Unpack the backup in `folder` into `dest` (a new or empty folder) and check it. Returns a list of problems
+    (empty = good)."""
+    real = lambda p: os.path.normcase(os.path.realpath(p))  # noqa: E731
+    subs = [os.path.join(dest, "reach-data"), os.path.join(dest, "notebook")]
+    for p in [dest, *subs]:
+        if any(real(p) == real(x) or real(p).startswith(real(x) + os.sep) for x in (DATA, NOTEBOOK)):
+            raise ValueError("A backup is never unpacked over the data Reach is using. Name another folder.")
+    for p in subs:
+        if os.path.exists(p) and (not os.path.isdir(p) or os.listdir(p)):
+            raise ValueError(f"{p} already has something in it. Name a new or empty folder.")
     with open(os.path.join(folder, "manifest.json"), encoding="utf-8") as f:
         man = json.load(f)
     os.makedirs(os.path.join(dest, "reach-data"), exist_ok=True)
     os.makedirs(os.path.join(dest, "notebook"), exist_ok=True)
     shutil.copy2(os.path.join(folder, "reach.db"), os.path.join(dest, "reach-data", "reach.db"))
+    if os.path.exists(os.path.join(folder, "server.ini")):
+        shutil.copy2(os.path.join(folder, "server.ini"), os.path.join(dest, "server.ini"))
     problems = []
     got = _counts(os.path.join(dest, "reach-data", "reach.db"))
     if got != man["counts"]:
@@ -229,3 +269,15 @@ def page_line():
     good = s.get("last_good")
     return (f"Last backup attempt {s.get('last_try')} didn't succeed ({s.get('message')}). "
             + (f"Last good backup: {good}." if good else "No good backup yet."))
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) != 4 or sys.argv[1] != "restore":
+        sys.exit("python reach_backup.py restore <dated backup folder> <new empty folder>")
+    try:
+        found = restore_to(sys.argv[2], sys.argv[3])
+    except (OSError, ValueError, zipfile.BadZipFile) as e:
+        sys.exit(f"Not restored: {e}")
+    print("Problems:\n  " + "\n  ".join(found) if found else f"Unpacked to {sys.argv[3]} and checked: complete.")
+    sys.exit(1 if found else 0)

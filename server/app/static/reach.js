@@ -19,13 +19,95 @@
   };
   const chatId = () => { const m = (location.pathname + location.hash).match(/\/chat\/([^/?#]+)/); return m ? decodeURIComponent(m[1]) : null; };
 
-  // Every tool call carries the open chat's id, so each chat uses its own notebook.
+  // A reply goes on when the user opens another chat, so its calls carry the id of the chat it was started in, not of
+  // the one on screen. All requests of one reply share one abort signal, which is how they are told apart.
+  const runs = new WeakMap();        // signal -> chat id
+  const signalOf = (input, init) => (init && init.signal) || (input instanceof Request ? input.signal : null);
+  const chatOf = (signal) => {
+    const known = signal && runs.get(signal);
+    if (known) return known;
+    const id = chatId();
+    if (signal && id) runs.set(signal, id);
+    return id;
+  };
+  // The Reach App's tools are called over one connection for all chats, without the reply's signal. So the calls each
+  // reply asks for are noted here, and a call is matched to its chat by name and arguments. A note ends with its reply:
+  // when the user stops it, or when the chat sends its next request.
+  const asked = [];                  // { chat, signal, name, args }, oldest first
+  const working = new Map();         // chat -> how many of its calls are running now
+  const dropNotes = (is) => { for (let i = asked.length - 1; i >= 0; i--) if (is(asked[i], i)) asked.splice(i, 1); };
+  const sameArgs = (a) => { try { return JSON.stringify(JSON.parse(a || '{}')); } catch (e) { return a || ''; } };
+  async function noteCalls(response, chat, signal) {
+    const tools = {};
+    let unused = false;              // the page runs no calls of an answer that was cut off or ended with an error
+    const rd = response.body.getReader(), dec = new TextDecoder();
+    let rest = '';
+    for (;;) {
+      const { done, value } = await rd.read();
+      const lines = (rest + (value ? dec.decode(value, { stream: true }) : '')).split('\n');
+      rest = done ? '' : lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith('data:')) continue;
+        if (/"error"|"finish_reason":\s*"length"/.test(line)) {
+          try { const c = JSON.parse(line.slice(5)); if (c.error || c.choices[0].finish_reason === 'length') unused = true; } catch (e) { /* not a whole chunk */ }
+        }
+        if (!line.includes('"tool_calls"')) continue;
+        try {
+          const c = JSON.parse(line.slice(5)).choices[0];
+          for (const t of ((c.delta && c.delta.tool_calls) || [])) {
+            const o = tools[t.index || 0] = tools[t.index || 0] || { chat, signal, name: '', args: '' };
+            if (t.function) { o.name += t.function.name || ''; o.args += t.function.arguments || ''; }
+          }
+          if (c.finish_reason) break;
+        } catch (e) { /* not a chunk with a call */ }
+      }
+      if (done) break;
+    }
+    if (unused || (signal && signal.aborted)) return;
+    for (const o of Object.values(tools)) asked.push({ ...o, args: sameArgs(o.args) });
+    while (asked.length > 200) asked.shift();
+  }
+  // The calls of one reply run one after the other, in the order it asked for them. So a chat whose call is running isn't
+  // making another one, a chat's first open note is the likeliest, and the notes before a call that runs were never made.
+  // Two chats can wait for the user's OK to the same call: the one just clicked in, on screen, is the one that goes on.
+  let clicked = { chat: null, at: 0 };
+  document.addEventListener('click', () => { clicked = { chat: chatId(), at: Date.now() }; }, true);
+  function takeNote(name, args, chat) {
+    dropNotes((a) => a.signal && a.signal.aborted);
+    const fits = (a) => a.name === name && a.args === args && (!chat || a.chat === chat);
+    const free = (a) => chat || !working.get(a.chat), first = (a) => asked.find((b) => b.chat === a.chat) === a;
+    const here = (a) => a.chat === clicked.chat && Date.now() - clicked.at < 1500;
+    const note = asked.find((a) => fits(a) && free(a) && here(a)) || asked.find((a) => fits(a) && free(a) && first(a)) || asked.find((a) => fits(a) && free(a)) || asked.find(fits);
+    if (!note) return null;
+    const at = asked.indexOf(note);
+    dropNotes((a, i) => a.chat === note.chat && i <= at);
+    return note.chat;
+  }
+  async function labelled(init, send) {
+    let m;
+    try { m = JSON.parse(init.body); } catch (e) { return send(init); }
+    if (!m || m.method !== 'tools/call' || !m.params) return send(init);
+    const args = sameArgs(JSON.stringify(m.params.arguments));
+    let chat = null;
+    for (let n = 0; n < 20 && !chat; n++) {   // the note is made from a copy of the answer, which can end a moment later
+      await new Promise((r) => setTimeout(r, 25));
+      chat = takeNote(m.params.name, args);
+    }
+    chat = chat || chatId();
+    if (chat) m.params._meta = { ...(m.params._meta || {}), 'reach/chat': chat };
+    working.set(chat, (working.get(chat) || 0) + 1);
+    try { return await send({ ...init, body: JSON.stringify(m) }); }
+    finally { working.set(chat, working.get(chat) - 1); if (!working.get(chat)) working.delete(chat); }
+  }
+
+  // Every tool call carries its chat's id, so each chat uses its own notebook.
   // The chat page's framework assigns its own window.fetch after this script runs. So the wrapper stays on
   // top: whatever is assigned later becomes the inner fetch that the wrapper calls.
+  const firstMessage = (body) => { try { return JSON.parse(body).messages.filter((m) => m.role === 'user').length === 1; } catch (e) { return false; } };
   const origFetch = window.fetch.bind(window);
   let innerFetch = origFetch, inInner = false;
   const reachFetch = (input, init) => {
-    let isModel = false, isMemTool = false, isTool = false;
+    let isModel = false, isMemTool = false, isTool = false, chat = null;
     try {
       // the page uses relative addresses such as ./v1/chat/completions: compare plain paths
       const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : (input && input.url) || '';
@@ -36,31 +118,46 @@
         isTool = true;
         isMemTool = typeof b === 'string' && b.includes('"memory_');
       }
-      if (method === 'POST' && /(^|\/)tools(\?|$)/.test(url) && chatId()) {
+      const signal = signalOf(input, init);
+      if (isTool && asked.length && init && typeof init.body === 'string') {
+        // a call to the server's own tools: its note, and those of the calls before it that were never made, are done
+        try { const b = JSON.parse(init.body); takeNote(b.tool, sameArgs(JSON.stringify(b.params)), chatOf(signal)); } catch (e) { /* no note */ }
+      }
+      if (method === 'POST' && /(^|\/)tools(\?|$)/.test(url) && chatOf(signal)) {
         const headers = new Headers((init && init.headers) || (input && input.headers) || {});
         if (!headers.has('X-Conversation-Id')) {
-          headers.set('X-Conversation-Id', chatId());
+          headers.set('X-Conversation-Id', chatOf(signal));
           init = { ...(init || {}), headers };
         }
       }
       isModel = method === 'POST' && /^\/?(v1\/)?(chat\/completions|completions?)(\?|$)/.test(url);
-      if (isModel && chatId()) {
+      chat = isModel ? chatOf(signal) : null;
+      if (chat) {
+        dropNotes((a) => a.chat === chat);   // what this chat's last reply didn't run, it won't run any more
         // the gateway adds this chat's project and the account's memory to the instructions
         const headers = new Headers((init && init.headers) || (input && input.headers) || {});
-        headers.set('X-Conversation-Id', chatId());
-        const pending = sessionStorage.getItem('reach.pendingProject');
-        if (pending) { headers.set('X-Reach-Project', pending); sessionStorage.removeItem('reach.pendingProject'); setTimeout(showProject, 1500); }
+        if (!headers.has('X-Conversation-Id')) headers.set('X-Conversation-Id', chat);
+        // what was chosen for a new chat belongs to the first message of one, not to whichever chat writes next
+        const pending = sessionStorage.getItem('reach.pendingProject'), imported = sessionStorage.getItem('reach.pendingImport');
+        const first = (pending || imported) && firstMessage(init && init.body);
+        if (pending && first) { headers.set('X-Reach-Project', pending); sessionStorage.removeItem('reach.pendingProject'); setTimeout(showProject, 1500); }
         // a notebook file dropped into this new chat before its first message: the gateway imports it now
-        if (sessionStorage.getItem('reach.pendingImport')) { headers.set('X-Reach-Import', '1'); sessionStorage.removeItem('reach.pendingImport'); }
+        if (imported && first) { headers.set('X-Reach-Import', '1'); sessionStorage.removeItem('reach.pendingImport'); }
         // other Reach add-ons add their own headers to model requests here
-        for (const h of (window.__reachModelHooks || [])) { try { h(headers, chatId()); } catch (e) { console.warn('[reach]', e); } }
+        for (const h of (window.__reachModelHooks || [])) { try { h(headers, chat); } catch (e) { console.warn('[reach]', e); } }
         init = { ...(init || {}), headers };
       }
     } catch (e) { console.warn('[reach]', e); }
     let p;
     if (inInner) return origFetch(input, init);   // the inner fetch called back into this one: go straight out
-    inInner = true;
-    try { p = innerFetch(input, init); } finally { inInner = false; }
+    const inner = (i) => { inInner = true; try { return innerFetch(input, i); } finally { inInner = false; } };
+    const RC = window.__REACH_CODE;
+    if (RC && init && typeof init.body === 'string' && init.body.includes('"tools/call"') && String(input && (input.href || input.url) || input) === 'http://127.0.0.1:' + RC.port + '/mcp') return labelled(init, inner);
+    p = inner(init);
+    if (RC && chat) {
+      window.__reachReplying = (window.__reachReplying || 0) + 1;
+      p.then((r) => { if (r.ok && r.body) return noteCalls(r.clone(), chat, signalOf(input, init)); }).catch(() => {}).then(() => { window.__reachReplying--; });
+    }
     if (isTool || isModel) {
       depthCalls++; watchDepth();
       p.then(() => {}, () => {}).then(() => { depthCalls--; });
@@ -316,12 +413,21 @@
   const leaseOf = () => { try { return JSON.parse(localStorage.getItem(LEASE) || 'null') || {}; } catch (e) { return {}; } };
   const mine = () => { const l = leaseOf(); return l.tab === tab && l.until > Date.now(); };
   const extend = () => { if (!mine()) throw new Error('another tab took over'); localStorage.setItem(LEASE, JSON.stringify({ tab, until: Date.now() + LEASE_MS })); };
+  // A short wait that a hidden tab gets too: browsers stretch its timers up to a minute, but not messages.
+  const moment = (ms) => new Promise((done) => {
+    const end = Date.now() + ms, c = new MessageChannel();
+    c.port1.onmessage = () => { if (Date.now() < end) c.port2.postMessage(0); else { c.port1.close(); done(); } };
+    if (document.visibilityState === 'hidden') c.port2.postMessage(0); else { c.port1.close(); setTimeout(done, ms); }
+  });
   async function lease() {
     const l = leaseOf();
     if (l.tab && l.tab !== tab && l.until > Date.now() && l.until < Date.now() + 2 * LEASE_MS) return false;
-    localStorage.setItem(LEASE, JSON.stringify({ tab, until: Date.now() + LEASE_MS }));
-    await new Promise((r) => setTimeout(r, 60));   // two tabs at the same moment: the last one to write has it
-    return mine();
+    // a short claim first: should the wait take longer after all, the other tabs don't have to wait for it
+    localStorage.setItem(LEASE, JSON.stringify({ tab, until: Date.now() + 1500 }));
+    await moment(60);   // two tabs at the same moment: the last one to write has it
+    if (!mine()) return false;
+    extend();
+    return true;
   }
   const release = () => { if (leaseOf().tab === tab) localStorage.removeItem(LEASE); };
   // A page that goes away ends its lease, and starts nothing after that ("hidden" comes after "pagehide" and would save once more).
@@ -367,6 +473,56 @@
     return true;
   }
 
+  // ---------- a deleted chat's notebook ----------
+  // The page deletes a chat itself. Here its delete in this tab is noticed, so the question comes where the user clicked:
+  // not for a chat another device or another tab deleted, nor for what Reach clears itself.
+  const ours = new Set();          // chats this script takes away (deleted on another device)
+  let gone = new Set(), askTimer = 0, asking = false;
+  const idbDelete = IDBObjectStore.prototype.delete;
+  IDBObjectStore.prototype.delete = function (key) {
+    try {
+      if (this.name === 'conversations' && typeof key === 'string' && !ours.has(key)) { gone.add(key); clearTimeout(askTimer); askTimer = setTimeout(askNotebooks, 600); }
+    } catch (e) { /* the delete itself goes on */ }
+    return idbDelete.apply(this, arguments);
+  };
+  async function askNotebooks() {
+    if (asking || !gone.size) return;
+    asking = true;
+    const all = [...gone], ids = [];
+    gone = new Set();
+    try {
+      for (const id of all) if (!(await T('conversations').get(id))) ids.push(id);
+      const has = ids.length ? (await api('notebooks/of', { method: 'POST', body: JSON.stringify({ ids }) })).ids : [];
+      if (has.length && await wantsNotebooksGone(has.length)) {
+        const r = await api('notebooks/delete', { method: 'POST', body: JSON.stringify({ ids: has }) });
+        const k = r.kept.length;
+        fileNote(k ? `${k === 1 ? 'A notebook' : k + ' notebooks'} could not be deleted and ${k === 1 ? 'is' : 'are'} still on the Notebooks page.`
+          : has.length === 1 ? 'The notebook was deleted.' : `${has.length} notebooks were deleted.`);
+      }
+    } catch (e) { console.warn('[reach] notebooks of deleted chats:', e); }   // kept
+    asking = false;
+    askNotebooks();
+  }
+  // Resolves to true only for a real click (or key press) on "Delete notebook"; everything else keeps it.
+  function wantsNotebooksGone(n) {
+    return new Promise((done) => {
+      const one = n === 1, d = document.createElement('div');
+      d.id = 'reach-nbdel-dlg'; d.className = 'reach-dlg';
+      d.innerHTML = `<div class="box" role="alertdialog" aria-modal="true" aria-labelledby="reach-nbdel-t"><h3 id="reach-nbdel-t">${one ? 'Delete this chat’s notebook too?' : `Delete the notebooks of these ${n} chats too?`}</h3>
+        <p>${one ? 'It holds what you wrote in the chat, its findings and its files.' : 'They hold what you wrote in the chats, their findings and their files.'} Deleting ${one ? 'it' : 'them'} can’t be undone in Reach. Older nightly backups still hold ${one ? 'it' : 'them'} until they expire.</p>
+        <p>${one ? 'A kept notebook stays' : 'Kept notebooks stay'} on the Notebooks page.</p>
+        <div class="row"><span></span><button class="del">Delete notebook${one ? '' : 's'}</button><button class="ok keep">Keep notebook${one ? '' : 's'}</button></div></div>`;
+      const end = (v) => { document.removeEventListener('keydown', onKey, true); d.remove(); done(v); };
+      const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); end(false); } };
+      document.addEventListener('keydown', onKey, true);
+      d.addEventListener('click', (e) => { if (e.target === d) end(false); });
+      d.querySelector('.keep').onclick = () => end(false);
+      d.querySelector('.del').onclick = (e) => end(e.isTrusted === true);
+      document.body.appendChild(d);
+      d.querySelector('.keep').focus();
+    });
+  }
+
   async function wipeLocal() {
     await db.transaction('rw', T('conversations'), T('messages'), T('groups'), async () => {
       await T('conversations').clear(); await T('messages').clear(); await T('groups').clear();
@@ -379,6 +535,7 @@
     let changed = false;
     for (const id of man.deleted) {
       if (await T('conversations').get(id)) {
+        ours.add(id);
         await db.transaction('rw', T('conversations'), T('messages'), async () => {
           await T('messages').where('convId').equals(id).delete(); await T('conversations').delete(id);
         });
@@ -550,8 +707,12 @@
     saveState();
     await inTurn(pull, true);
     await inTurn(push, false);
-    setInterval(() => guarded(push, false), 5000);
-    setInterval(() => guarded(pull, false), 20000);
+    // one after the other: with a timer each, one of them kept finding the other at work and was skipped
+    let pulled = Date.now();
+    setInterval(async () => {
+      await guarded(push, false);
+      if (Date.now() - pulled > 19000 && await guarded(pull, false)) pulled = Date.now();
+    }, 5000);
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') guarded(push, true); else guarded(pull, false); });
   }
 

@@ -414,6 +414,17 @@
   // ---------- approval cards
   const shown = new Set();
   function renderCards() {
+    // a reply in another chat goes on by itself and may need an answer there
+    const others = (state.waitingElsewhere || []).filter((id) => id !== 'new');
+    let note = document.getElementById('rc-elsewhere');
+    if (!others.length) { if (note) note.remove(); }
+    else if (!note || note.dataset.id !== others[0]) {
+      if (note) note.remove();
+      note = document.createElement('div');
+      note.id = 'rc-elsewhere'; note.className = 'rc-card info'; note.dataset.id = others[0];
+      note.innerHTML = `<div class="t">Another chat is waiting for your answer</div><div class="btns"><a href="#/chat/${encodeURIComponent(others[0])}">Open that chat</a></div>`;
+      dock.prepend(note);
+    }
     const ids = new Set(state.pending.map((p) => p.id));
     for (const el of [...dock.querySelectorAll(':scope > .rc-card:not(.info)')]) if (!ids.has(el.dataset.id)) { el.remove(); shown.delete(el.dataset.id); }   // approval cards only: info cards and helper rows stay
     for (const p of state.pending) {
@@ -471,7 +482,8 @@
       if (busyCalls === 0) {
         busyCalls++;
         const id = chatId();
-        state = id !== lastChat ? await call('/rc/context', { chat: id }) : await call('/rc/state?chat=' + encodeURIComponent(id));
+        const replying = window.__reachReplying > 0;   // the app doesn't update itself while a reply is going on, in any chat
+        state = id !== lastChat ? await call('/rc/context', { chat: id, replying }) : await call('/rc/state?chat=' + encodeURIComponent(id) + (replying ? '&replying=1' : ''));
         lastChat = id;
         render();
       }
