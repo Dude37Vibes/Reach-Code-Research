@@ -146,6 +146,24 @@
       ],
       "timeout_ms": 180000
     },
+    "sources": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "-I",
+        "{{APP}}\\reach_mcp.py",
+        "sources"
+      ],
+      "timeout_ms": 240000
+    },
+    "assets": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "-I",
+        "{{APP}}\\reach_mcp.py",
+        "assets"
+      ],
+      "timeout_ms": 240000
+    },
     "jobs": {
       "command": "{{PYTHON}}",
       "args": [

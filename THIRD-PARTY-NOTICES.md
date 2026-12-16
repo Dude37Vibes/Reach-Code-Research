@@ -35,6 +35,19 @@ Authors are named exactly as each project's own licence file or package page nam
 | pypdf (the PDF reader) | Mathieu Fenniak and contributors (py-pdf) | [github.com/py-pdf/pypdf](https://github.com/py-pdf/pypdf) | BSD-3-Clause |
 | Docker Desktop | Docker, Inc. | [docker.com/products/docker-desktop](https://www.docker.com/products/docker-desktop/) | [Docker Subscription Service Agreement](https://docs.docker.com/subscription/desktop-license/) (accepted in Docker's own installer) |
 
+## Online sources
+
+Reach asks these public services directly when a question needs them. Nothing of theirs is included, and none needs a key. Each service's own terms apply to what it returns.
+
+| What | By | Link |
+|---|---|---|
+| Crossref (papers and books) | Crossref | [crossref.org](https://www.crossref.org) |
+| Directory of Open Access Journals | DOAJ | [doaj.org](https://doaj.org) |
+| Library of Congress collections | Library of Congress | [loc.gov](https://www.loc.gov) |
+| Saved copies of web pages | Internet Archive | [web.archive.org](https://web.archive.org) |
+| Index of crawled web pages | Common Crawl Foundation | [commoncrawl.org](https://commoncrawl.org) |
+| Textures, 3D models and skies, all CC0 | Powered by Poly Haven | [polyhaven.com](https://polyhaven.com) |
+
 ## The code sandbox (optional, in Docker)
 
 Built from the `python:3.13-slim` Docker Official Image ([docker-library/python](https://github.com/docker-library/python), by Docker, Inc., MIT for the image packaging; [hub.docker.com/_/python](https://hub.docker.com/_/python)) with these packages from PyPI:

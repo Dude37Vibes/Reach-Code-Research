@@ -35,7 +35,7 @@ OWN_TOOL_PREFIXES = ("notebook_", "files_", "image_", "archive_", "reddit_", "jo
 OWN_BROWSER_TOOLS = {"browser_browser_reverse_image_search", "browser_browser_snapshot_more"}
 SEARCH_TOOLS = {"web_search": "query", "archive_search": "query", "archive_fulltext": "query",
                 "reddit_search": "query", "browser_browser_reverse_image_search": "source",
-                "web_quick_research": "query", "web_detailed_research": "query"}
+                "web_quick_research": "query", "web_detailed_research": "query", "sources_search": "query", "assets_search": "query"}
 OPEN_TOOLS = {"page_fetch": "url", "pdf_read": "url", "browser_browser_navigate": "url", "image_view": "source",
               "archive_item": "identifier", "reddit_thread": "link"}
 
@@ -77,7 +77,7 @@ def model_auth():
 
 # ---------- tools may not reach this PC or the home network (update list 4, B2) ----------
 NO_URL_CHECK = ("notebook_", "memory_", "files_", "pages_", "chats_", "skills_", "tools_", "code_", "jobs_")
-QUERY_ONLY = {"web_search", "archive_search", "archive_fulltext", "reddit_search", "web_quick_research",
+QUERY_ONLY = {"web_search", "sources_search", "assets_search", "archive_search", "archive_fulltext", "reddit_search", "web_quick_research",
               "web_detailed_research", "web_generate_report"}
 BARE_URL_ARGS = {("page_fetch", "url"), ("pdf_read", "url"), ("browser_browser_navigate", "url")}
 REDIRECT_CHECK = {"page_fetch", "pdf_read", "image_view", "browser_browser_reverse_image_search"}
@@ -120,7 +120,7 @@ def tool_url_problem(tool, params):
 
 
 # ---------- memory written after web content waits for the user's Keep (update list 4, B5) ----------
-WEB_TOOL_PREFIXES = ("web_", "page_", "pdf_", "browser_", "archive_", "reddit_", "image_")
+WEB_TOOL_PREFIXES = ("sources_", "assets_", "web_", "page_", "pdf_", "browser_", "archive_", "reddit_", "image_")
 TAINT = {}      # (user, chat) -> True when this turn has had web content
 
 
@@ -300,7 +300,7 @@ def model_ok():
         return False
 
 
-CODE_TOOLS_FROM_SERVER = ("web_", "page_", "pdf_", "archive_", "reddit_", "browser_", "fetch", "search", "tools_", "skills_")
+CODE_TOOLS_FROM_SERVER = ("sources_", "assets_", "web_", "page_", "pdf_", "archive_", "reddit_", "browser_", "fetch", "search", "tools_", "skills_")
 
 # ============================ tool search ============================
 # The ~50 server tools take ~9,000 tokens of every request. The model gets a core set plus tools_search, which

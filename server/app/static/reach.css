@@ -157,6 +157,10 @@ a.reach-cite:hover { background: #409CFF; }
    and it still shows while being edited (the card then has no .markdown-system-content). */
 .chat-message:has(.markdown-system-content) { display: none !important; }
 
+/* the credit under answers that used Poly Haven's assets */
+.reach-credit { max-width: 48rem; margin: 6px auto 0; font-size: 12px; }
+.reach-credit a { color: #AEAEB2; text-decoration: underline; }
+
 /* quick or deep web search: the buttons, and the progress line */
 #reach-depth { position: fixed; left: 50%; bottom: 150px; transform: translateX(-50%); z-index: 59; box-sizing: border-box; width: min(92vw, 560px); padding: 12px 14px;
   font-size: 13px; line-height: 1.45; color: #D1D1D6; background: #1C1C1E; border: 1px solid #3A3A3C; border-radius: 12px; box-shadow: 0 8px 28px #0008; }

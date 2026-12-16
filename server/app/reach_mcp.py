@@ -1,6 +1,6 @@
 """Reach tool servers (MCP over stdio, standard library only).
 
-Run with one of:  notebook | files | image | archive | reddit | jobs
+Run with one of:  notebook | files | image | archive | reddit | sources | assets | jobs
 The gateway adds the chat's identity to every call as the hidden "_ctx" argument,
 so each chat reads and writes only its own notebook.
 """
@@ -882,12 +882,16 @@ def skills_call(name, args):
 
 # ======================= MCP plumbing =======================
 
+import sources  # noqa: E402
+
 SERVERS = {
     "notebook": (NOTEBOOK_TOOLS, notebook_call),
     "files": (FILES_TOOLS, files_call),
     "image": (IMAGE_TOOLS, image_call),
     "archive": (ARCHIVE_TOOLS, archive_call),
     "reddit": (REDDIT_TOOLS, reddit_call),
+    "sources": (sources.SOURCES_TOOLS, sources.sources_call),
+    "assets": (sources.ASSETS_TOOLS, sources.assets_call),
     "jobs": (JOBS_TOOLS, jobs_call),
     "code": (CODE_TOOLS, code_call),
     "pages": (PAGES_TOOLS, pages_call),

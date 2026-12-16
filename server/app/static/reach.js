@@ -123,6 +123,16 @@
       : `${n(s.searches, 'search')}, ${n(s.pages, 'page')}, ${time}. Deep search checks many free public sources, and each one asks automated tools to go slowly. This can take several minutes; Reach is working, not stuck.`;
   }
 
+  // ---------- the credit Poly Haven asks for, under every answer that used its assets ----------
+  setInterval(() => {
+    document.querySelectorAll('.chat-message').forEach((m) => {
+      if (m.querySelector('.reach-credit, .markdown-system-content') || !/\bassets_(search|files)\b|polyhaven\.(com|org)/.test(m.textContent)) return;
+      const c = document.createElement('div'); c.className = 'reach-credit';
+      c.innerHTML = '<a href="https://polyhaven.com" target="_blank" rel="noopener noreferrer">Powered by Poly Haven</a>';
+      m.appendChild(c);
+    });
+  }, 2000);
+
   // ---------- "waiting for the model" (it answers one request at a time) ----------
   let modelCalls = 0, waitTimer = null, waiting = false;
   function watchWaiting() {

@@ -18,7 +18,8 @@ import paths
 QUICK_SEARCHES, QUICK_PAGES, QUICK_SECONDS = 4, 4, 120
 WAIT_FOR_PAGE = 8          # seconds: no page asked for the buttons, so nobody can click them
 WAIT_FOR_ANSWER = 180      # seconds: the buttons are up but nobody clicked
-SEARCHES = {"web_search", "archive_search", "archive_fulltext", "reddit_search", "browser_browser_reverse_image_search"}
+SEARCHES = {"web_search", "archive_search", "archive_fulltext", "reddit_search", "browser_browser_reverse_image_search", "sources_search",
+            "sources_captures"}
 LONG_RUNS = {"web_quick_research", "web_detailed_research", "web_generate_report"}
 PAGES = {"page_fetch", "pdf_read", "browser_browser_navigate", "image_view", "archive_item", "reddit_thread"}
 SUMMARY_REQUEST = "Write a SHORT summary (under 800 words)"     # the start of compactionPrompt in webui-config.json
@@ -151,6 +152,10 @@ def _what(tool, params):
              "reddit_search": "Reddit", "browser_browser_reverse_image_search": "similar pictures"}.get(tool)
     if tool in LONG_RUNS:
         where = "many sources in one long run"
+    if tool == "sources_search":
+        where = {"crossref": "Crossref", "doaj": "DOAJ", "loc": "the Library of Congress"}.get(str(p.get("source")), "open catalogues")
+    if tool == "sources_captures":
+        where = "Common Crawl" if p.get("from") == "commoncrawl" else "the Internet Archive's saved pages"
     if tool == "web_search":
         where = {"searxng": "the web", "": "the web"}.get(str(p.get("engine") or ""), str(p.get("engine")))
     return f"searching {where}: {q[:80]}"
