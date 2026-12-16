@@ -387,7 +387,7 @@ namespace ReachCode
                 case "multi_edit": r = MultiEdit(args, project, chat.Cp); break;
                 case "list_dir": r = Tools.ListDir(args, project); break;
                 case "glob": r = Tools.Glob(args, project); break;
-                case "grep": r = Tools.Grep(args, project); break;
+                case "grep": r = Tools.Grep(args, project); if (Addons.Active(CodeNav.Id)) CodeNav.Hint(args, r); break;
                 case "search_project": r = Search.Run(args, project, Search.Near); break;
                 case "run_command":
                     {
@@ -397,6 +397,8 @@ namespace ReachCode
                 case "command_output": r = Tools.CommandOutput(args); break;
                 case "stop_command": r = Tools.StopCommand(args); break;
                 case "task": r = RunTask(chat, args, project, epoch); break;
+                case "code_definition": case "code_references": case "code_problems":
+                    r = CodeNav.Call(tool, args, project, () => Interlocked.Read(ref stopEpoch) != epoch); break;
                 case "map_start": case "map_run": case "map_view": case "map_export": case "map_compile":
                     r = MapBuilder.Call(tool, args, project, () => Interlocked.Read(ref stopEpoch) != epoch); break;
                 default: return ToolResult.Err("Unknown tool: " + tool);

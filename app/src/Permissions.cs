@@ -20,7 +20,7 @@ namespace ReachCode
         public static readonly string[] Modes = { "ask", "acceptEdits", "plan", "auto", "bypass" };
 
         public static readonly HashSet<string> ReadTools = new HashSet<string> {
-            "read_file", "list_dir", "glob", "grep", "search_project", "view_image", "notebook_read", "notebook_add", "todo_write",
+            "read_file", "list_dir", "glob", "grep", "search_project", "code_definition", "code_references", "code_problems", "view_image", "notebook_read", "notebook_add", "todo_write",
             "ask_user", "exit_plan_mode", "command_output", "stop_command" };
         public static readonly HashSet<string> EditTools = new HashSet<string> { "write_file", "edit_file", "multi_edit" };
         public static readonly HashSet<string> ComputerTools = new HashSet<string> {

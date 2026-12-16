@@ -1,0 +1,65 @@
+[
+ {
+  "name": "code_definition",
+  "description": "Python: where a class, function, method or variable is defined. Understands imports and classes, unlike grep.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "symbol": {
+     "type": "string",
+     "description": "The name, e.g. total or Cart.total"
+    },
+    "path": {
+     "type": "string",
+     "description": "Optional: a file that uses the name. Needed for names from libraries"
+    },
+    "line": {
+     "type": "integer",
+     "description": "Optional, with path: the line where the name is"
+    }
+   },
+   "required": [
+    "symbol"
+   ]
+  }
+ },
+ {
+  "name": "code_references",
+  "description": "Python: every place that uses a class, function, method or variable, also through imports. Use it before renaming or changing something.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "symbol": {
+     "type": "string",
+     "description": "The name, e.g. total or Cart.total"
+    },
+    "path": {
+     "type": "string",
+     "description": "Optional: a file that uses the name. Needed for names from libraries"
+    },
+    "line": {
+     "type": "integer",
+     "description": "Optional, with path: the line where the name is"
+    }
+   },
+   "required": [
+    "symbol"
+   ]
+  }
+ },
+ {
+  "name": "code_problems",
+  "description": "Python: problems in one file without running it: unknown names, wrong imports, calls and types.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "path": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "path"
+   ]
+  }
+ }
+]

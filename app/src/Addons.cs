@@ -16,7 +16,7 @@ namespace ReachCode
     /// Reach App button's panel. None is installed without a click.</summary>
     public static class Addons
     {
-        public static readonly string[] Known = { "map-builder" };
+        public static readonly string[] Known = { "map-builder", CodeNav.Id };
         static readonly object L = new object();
         static List<ReachShared.Release.Addon> listed = new List<ReachShared.Release.Addon>();   // of the running version's release
         static readonly Dictionary<string, string> errors = new Dictionary<string, string>();
@@ -42,7 +42,7 @@ namespace ReachCode
                     foreach (var o in (System.Collections.IEnumerable)Json.Read(File.ReadAllText(Path.Combine(Folder(id), "tools.json"))))
                     {
                         var t = o as Dictionary<string, object>;
-                        if (t != null && MapBuilder.ToolNames.Contains(Json.Str(t, "name"))) list.Add(t);
+                        if (t != null && (id == CodeNav.Id ? CodeNav.ToolNames : MapBuilder.ToolNames).Contains(Json.Str(t, "name"))) list.Add(t);
                     }
                 }
                 catch (Exception e) { Log.W("add-on " + id + ": " + e.Message); }
@@ -245,6 +245,8 @@ namespace ReachCode
             }
             var info = Json.Obj(File.ReadAllText(Path.Combine(next, "addon.json")));
             if (Json.Str(info, "id") != id) throw new IOException("The file is a different add-on.");
+            if (id == CodeNav.Id) CodeNav.Sweep(true);              // its program can't be replaced while it runs
+            Fetch(Json.Sub(info, "program"), dir, next);
             File.WriteAllText(Path.Combine(next, "package.sha256"), sha256.ToLowerInvariant());
             if (Directory.Exists(old)) Directory.Delete(old, true);
             if (Directory.Exists(dir)) Directory.Move(dir, old);
@@ -253,11 +255,35 @@ namespace ReachCode
             try { if (Directory.Exists(old)) Directory.Delete(old, true); } catch { }
         }
 
+        /// <summary>The program an add-on runs, when its addon.json names one: fetched from its maker's own release on GitHub and
+        /// checked against the size and SHA-256 fixed in this add-on. An add-on update with the same program keeps the copy that is there.</summary>
+        static void Fetch(Dictionary<string, object> program, string have, string next)
+        {
+            if (program == null) return;
+            string file = Json.Str(program, "file", ""), sha = Json.Str(program, "sha256", "").ToLowerInvariant();
+            if (!Regex.IsMatch(file, @"\A[A-Za-z0-9_-]+\.exe\z") || sha.Length != 64) throw new IOException("The add-on names its program wrongly.");
+            string mark = Path.Combine(have, "program.sha256"), dest = Path.Combine(next, file), zip = Path.Combine(next, "program.zip");
+            if (File.Exists(mark) && File.ReadAllText(mark).Trim() == sha && File.Exists(Path.Combine(have, file))) File.Copy(Path.Combine(have, file), dest);
+            else
+            {
+                ReachShared.Release.Download(Json.Str(program, "url"), zip, Convert.ToInt64(program["size"]), sha, ReachShared.Release.GitHub, null, CancellationToken.None);
+                using (var z = ZipFile.OpenRead(zip))
+                {
+                    var e = z.Entries.FirstOrDefault(x => x.Name == file);
+                    if (e == null || e.Length > 200L * 1024 * 1024) throw new IOException("The program isn't in its download.");
+                    e.ExtractToFile(dest);
+                }
+                File.Delete(zip);
+            }
+            File.WriteAllText(Path.Combine(next, "program.sha256"), sha);
+        }
+
         /// <summary>Removing one also counts as "no" for this version, so it isn't offered again straight away.</summary>
         public static void Remove(string id, string version)
         {
             if (!Known.Contains(id)) return;
             Decline(id, version);
+            if (id == CodeNav.Id) CodeNav.Sweep(true);
             try { if (Directory.Exists(Folder(id))) Directory.Delete(Folder(id), true); }
             catch (Exception e) { lock (L) errors[id] = "Couldn't remove it: " + e.Message; }
         }

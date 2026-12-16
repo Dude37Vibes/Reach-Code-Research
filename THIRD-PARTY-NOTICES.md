@@ -90,6 +90,14 @@ The add-on is Reach's own code; nothing below is included. The layout of the map
 | Blender | Blender Foundation and contributors | [blender.org](https://www.blender.org) | GPL-3.0-or-later |
 | Counter-Strike 2 and its Workshop Tools | Valve Corporation | [store.steampowered.com/app/730](https://store.steampowered.com/app/730/CounterStrike_2/) | Steam Subscriber Agreement |
 
+## The Python code navigation add-on
+
+The program below is fetched from its maker's own release only when you install the add-on, and checked against a fixed checksum.
+
+| What | By | Link | Licence |
+|---|---|---|---|
+| ty 1.4.0 (Python language server) | Astral Software Inc. | [github.com/astral-sh/ty](https://github.com/astral-sh/ty) | MIT |
+
 ## Reach itself
 
 - Reach logo: original artwork for this project ([brand/](brand/)), MIT.

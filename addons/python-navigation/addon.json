@@ -1,0 +1,15 @@
+{
+  "id": "python-navigation",
+  "name": "Code navigation for Python",
+  "part": "app",
+  "description": "Reach finds where a Python name is defined and everywhere it is used, and lists problems in a file, instead of only searching the text. It reads your project on this PC and changes nothing.",
+  "needs": "nothing else. Installing it downloads the language server ty (16 MB, MIT licence) from its maker's GitHub release.",
+  "program": {
+    "name": "ty 1.4.0",
+    "file": "ty.exe",
+    "url": "https://github.com/astral-sh/ty/releases/download/1.4.0/ty-x86_64-pc-windows-msvc.zip",
+    "size": 15888869,
+    "sha256": "978f7b9323fca20230151fd412d38a385222dc17c7c643552f6c8be4a583359f",
+    "licence": "MIT"
+  }
+}
