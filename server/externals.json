@@ -1,6 +1,6 @@
 {
-  "_note": "Everything the installer downloads from outside this repository, pinned by SHA-256. A release changes these only by shipping a new copy of this file. Only the hosts in allowed_hosts are ever contacted for them.",
-  "allowed_hosts": ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "huggingface.co", "cdn-lfs.huggingface.co", "cdn-lfs-us-1.huggingface.co", "cas-bridge.xethub.hf.co", "www.python.org", "desktop.docker.com"],
+  "_note": "Everything the installer downloads from outside this repository, pinned by SHA-256. A release changes these only by shipping a new copy of this file. Only the hosts in allowed_hosts are contacted for them, plus huggingface.co's own download servers (*.huggingface.co, *.hf.co) when a model download is redirected there (see shared/Release.cs).",
+  "allowed_hosts": ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "huggingface.co", "www.python.org", "desktop.docker.com"],
   "files": [
     {
       "id": "llama-cuda",

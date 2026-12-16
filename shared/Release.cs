@@ -18,6 +18,8 @@ namespace ReachShared
     public static class Release
     {
         public const string Repo = "Dude37Vibes/Reach-Code-Research";
+        // the model's source; a download from huggingface.co must start in this repository
+        const string HuggingFacePath = "/mradermacher/Qwen3.6-35B-A3B-Fable-5-Distill-heretic-GGUF/resolve/";
         static readonly string[] GitHubHosts = { "api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com" };
 
         static Release()
@@ -28,11 +30,30 @@ namespace ReachShared
         public class Asset { public string Name, Url; public long Size; public string Sha256; }
         public class Info { public string Version, Tag, Notes; public Asset Server, App; public Dictionary<string, object> Manifest; }
 
-        static HttpWebRequest Req(string url, string[] hosts)
+        /// <summary>An address outside Reach's list. Trying again can't help, so it isn't retried.</summary>
+        public class RefusedHostException : Exception
+        {
+            public readonly string Host;
+            public RefusedHostException(Uri u) : base("Reach refused to contact " + u.Host + (u.Scheme != "https" ? " without HTTPS" : "") + ": it isn't on Reach's list of download servers.") { Host = u.Host; }
+        }
+
+        /// <summary>May this address be contacted? first is the address the download started from. Every source uses the
+        /// exact host list, except Hugging Face: it hands downloads to servers that differ by region and change over
+        /// time, so a download that started in the pinned repository there may be redirected to huggingface.co, *.huggingface.co or
+        /// *.hf.co. What was downloaded is only accepted if its size and SHA-256 match the pinned ones.</summary>
+        static bool Allowed(Uri u, Uri first, string[] hosts)
+        {
+            if (u.Scheme != "https" || !u.IsDefaultPort) return false;
+            var h = u.Host.ToLowerInvariant();
+            if (first.Host.ToLowerInvariant() != "huggingface.co") return Array.IndexOf(hosts, h) >= 0;
+            if (Array.IndexOf(hosts, "huggingface.co") < 0 || !first.AbsolutePath.StartsWith(HuggingFacePath, StringComparison.Ordinal)) return false;
+            return h == "huggingface.co" || h.EndsWith(".huggingface.co", StringComparison.Ordinal) || h.EndsWith(".hf.co", StringComparison.Ordinal);
+        }
+
+        static HttpWebRequest Req(string url, Uri first, string[] hosts)
         {
             var u = new Uri(url);
-            if (u.Scheme != "https" || Array.IndexOf(hosts, u.Host.ToLowerInvariant()) < 0)
-                throw new InvalidOperationException("Refused to contact " + u.Host + ": it isn't one of Reach's pinned download hosts.");
+            if (!Allowed(u, first, hosts)) throw new RefusedHostException(u);
             var r = (HttpWebRequest)WebRequest.Create(u);
             r.UserAgent = "Reach-Updater";
             r.AllowAutoRedirect = false;   // redirects are followed by hand, so every hop is checked against the list
@@ -42,9 +63,10 @@ namespace ReachShared
 
         static HttpWebResponse Get(string url, string[] hosts, long from = 0, string accept = null)
         {
+            var first = new Uri(url);
             for (int hop = 0; hop < 6; hop++)
             {
-                var r = Req(url, hosts);
+                var r = Req(url, first, hosts);
                 if (accept != null) r.Accept = accept;
                 if (from > 0) r.AddRange(from);
                 HttpWebResponse resp;
@@ -159,6 +181,12 @@ namespace ReachShared
                     return;
                 }
                 catch (OperationCanceledException) { throw; }
+                catch (RefusedHostException e)
+                {
+                    throw new IOException("Couldn't download " + Path.GetFileName(dest) + ": " + new Uri(url).Host + " sent the download to " + e.Host +
+                                          ", which isn't on Reach's list of download servers, so Reach refused it. This is a fault in Reach, not in your internet connection. " +
+                                          "Please report it at https://github.com/" + Repo + "/issues with this server name: " + e.Host, e);
+                }
                 catch (Exception e)
                 {
                     last = e;
