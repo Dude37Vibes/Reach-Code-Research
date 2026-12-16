@@ -164,6 +164,8 @@ a.reach-cite:hover { background: #409CFF; }
 /* quick or deep web search: the buttons, and the progress line */
 #reach-depth { position: fixed; left: 50%; bottom: 150px; transform: translateX(-50%); z-index: 59; box-sizing: border-box; width: min(92vw, 560px); padding: 12px 14px;
   font-size: 13px; line-height: 1.45; color: #D1D1D6; background: #1C1C1E; border: 1px solid #3A3A3C; border-radius: 12px; box-shadow: 0 8px 28px #0008; }
+/* the question comes first: cards of the Reach App wait behind it instead of covering its buttons */
+body:has(#reach-depth[data-kind="ask"]) #rc-info { display: none !important; }
 #reach-depth .row { display: flex; gap: 8px; margin: 10px 0; }
 #reach-depth button { flex: 1; padding: 8px 10px; font: inherit; text-align: left; color: #F5F5F7; background: #2C2C2E; border: 1px solid #48484A; border-radius: 9px; cursor: pointer; }
 #reach-depth button:hover { border-color: #0A84FF; }

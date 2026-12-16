@@ -74,7 +74,13 @@ def write_json(path, data):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    for wait in (.02, .05, .1, .2, 0):
+        try:
+            return os.replace(tmp, path)
+        except PermissionError:         # Windows: another part of Reach is reading the file at this very moment
+            if not wait:
+                raise
+            time.sleep(wait)
 
 
 def read_jsonl(path):
@@ -210,8 +216,8 @@ def log_search(path, engine, query, results):
                  {"time": now(), "engine": engine or "", "query": query or "", "results": results[:40]})
 
 
-def log_opened(path, tool, url):
-    append_jsonl(os.path.join(path, "opened.jsonl"), {"time": now(), "tool": tool, "url": url})
+def log_opened(path, tool, url, failed=False):
+    append_jsonl(os.path.join(path, "opened.jsonl"), {"time": now(), "tool": tool, "url": url, **({"failed": True} if failed else {})})
 
 
 _word = re.compile(r"[a-z0-9]+")

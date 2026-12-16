@@ -14,6 +14,7 @@ import officeconv  # noqa: E402
 import paths  # noqa: E402
 import reach_backup  # noqa: E402  (nightly backup)
 import reachdata  # noqa: E402
+import citecheck  # noqa: E402  (which of an answer's sources were really read)
 import pagecheck  # noqa: E402  (the chat page self-test)
 import updater  # noqa: E402  (Reach Server's own updates)
 import depth  # noqa: E402  (quick or deep web search)
@@ -1301,9 +1302,23 @@ def extract_results(raw):
     return results[:60]
 
 
-def log_tool(user, chat, tool, params, raw_response):
+def log_tool(user, chat, tool, params, raw_response, before=()):
     if not chat:
         return
+    said = citecheck.said(raw_response)[0]
+    if tool in depth.LONG_RUNS:                     # the pages the long run read (noted by ldr_mcp_shim.py)
+        path = nbcore.nb_dir(user, chat)
+        nbcore.ensure(path, chat_name(user, chat), chat)
+        for one in nbcore.read_json(depth.PROGRESS, {}).get("opened") or []:
+            if one not in before:
+                nbcore.log_opened(path, tool, one[1])
+    if tool.startswith("browser_browser_") and tool not in SEARCH_TOOLS:    # where the browser ended up, also after a click
+        at = re.search(r"Page URL: (https?://\S+)", said)
+        if at and not citecheck.failed(raw_response):
+            path = nbcore.nb_dir(user, chat)
+            nbcore.ensure(path, chat_name(user, chat), chat)
+            if tool not in OPEN_TOOLS or at.group(1) != params.get("url"):
+                nbcore.log_opened(path, tool, at.group(1))
     if tool in SEARCH_TOOLS:
         path = nbcore.nb_dir(user, chat)
         nbcore.ensure(path, chat_name(user, chat), chat)
@@ -1312,7 +1327,7 @@ def log_tool(user, chat, tool, params, raw_response):
     elif tool in OPEN_TOOLS and params.get(OPEN_TOOLS[tool]):
         path = nbcore.nb_dir(user, chat)
         nbcore.ensure(path, chat_name(user, chat), chat)
-        nbcore.log_opened(path, tool, str(params[OPEN_TOOLS[tool]]))
+        nbcore.log_opened(path, tool, str(params[OPEN_TOOLS[tool]]), citecheck.failed(raw_response))
 
 
 # ============================ HTTP handler ============================
@@ -2418,6 +2433,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         body = self.body() if self.command in ("POST", "PUT", "PATCH", "DELETE") else None
         tool, params, chat = None, None, self.headers.get("X-Conversation-Id")
         self._depth = self._asked = None
+        self._opened_before = ()
         service = user == SERVICE_USER
         if service and not url.path.startswith("/v1/"):
             return self.send_json({"error": "forbidden"}, 403)
@@ -2439,6 +2455,8 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                     if said:
                         self._depth = None
                         return self.send_json({"plain_text_response": said})
+                if tool in depth.LONG_RUNS:
+                    self._opened_before = nbcore.read_json(depth.PROGRESS, {}).get("opened") or ()
                 if is_web_tool(tool):
                     TAINT[(user, chat)] = True
                 if tool and needs_ctx(tool):
@@ -2534,7 +2552,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             return self.send_html(page("Reach is starting", "<p>The model is still loading (or stopped). Wait a moment and refresh.</p>"), 502)
         ctype = r.getheader("Content-Type", "")
         is_index = self.command == "GET" and "text/html" in ctype and url.path in ("/", "/index.html")
-        logging = tool and (tool in SEARCH_TOOLS or tool in OPEN_TOOLS)
+        logging = tool and (tool in SEARCH_TOOLS or tool in OPEN_TOOLS or tool in depth.LONG_RUNS or tool.startswith("browser_browser_"))
         try:
             if is_index:
                 raw = r.read()
@@ -2544,7 +2562,8 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 return self.send_bytes(r.status, self.page_index(raw), ctype)
             if self._depth:
                 raw = r.read()
-                note, self._depth = depth.after(self._depth), None
+                unread = tool in depth.PAGES and (r.status != 200 or citecheck.failed(raw.decode("utf-8", "replace")))
+                note, self._depth = depth.after(self._depth, unread), None
                 try:
                     j = json.loads(raw) if note and not r.getheader("Content-Encoding") else None
                     if j and isinstance(j.get("plain_text_response"), str):
@@ -2555,7 +2574,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                     out = raw
                 try:
                     if logging and r.status == 200:
-                        log_tool(user, chat, tool, params, raw.decode("utf-8", "replace"))
+                        log_tool(user, chat, tool, params, raw.decode("utf-8", "replace"), self._opened_before)
                 except Exception:  # noqa: BLE001
                     traceback.print_exc()
                 return self.send_bytes(r.status, out, ctype)
@@ -2567,6 +2586,10 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                     msg = j["choices"][0]["message"]
                     if not msg.get("tool_calls"):
                         extra = code_fallback(ctx[2], re.sub(r"(?s)<think>.*?</think>", "", msg.get("content") or ""))
+                        known = citecheck.Sources(nbcore.nb_dir(ctx[0], ctx[1]), ctx[2], _text_of)
+                        if known.web and msg.get("content"):
+                            msg["content"] = known.text(msg["content"], {}) + known.footer()
+                            raw = json.dumps(j).encode()
                         if extra:
                             msg["content"] = (msg.get("content") or "") + extra
                             raw = json.dumps(j).encode()
@@ -2592,6 +2615,10 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             size = 0
             ceiling = getattr(self, "_ceiling", False)
             keep = False
+            marks = None
+            if ctx and r.status == 200 and "event-stream" in ctype and not r.getheader("Content-Encoding"):
+                known = citecheck.Sources(nbcore.nb_dir(ctx[0], ctx[1]), ctx[2], _text_of)
+                marks = citecheck.Stream(known, log) if known.web else None
             while True:
                 try:
                     chunk = r.read1(65536) if hasattr(r, "read1") else r.read(65536)
@@ -2619,12 +2646,19 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                             log("code block added under an answer in", self._check_ctx[1], "for", self._check_ctx[0])
                     except Exception as e:  # noqa: BLE001
                         log("code block:", e)
+                if marks:
+                    chunk = marks.feed(chunk)
+                    if not chunk:
+                        continue
                 if chunked:
                     self.wfile.write(b"%x\r\n" % len(chunk) + chunk + b"\r\n")
                 else:
                     self.wfile.write(chunk)
                 self.wfile.flush()
+            rest = marks.close() if marks else b""
             if chunked:
+                if rest:
+                    self.wfile.write(b"%x\r\n" % len(rest) + rest + b"\r\n")
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
             if closer:

@@ -62,7 +62,7 @@ def set_default(user, value):
 
 def _new(text):
     return {"text": text, "depth": None, "why": "", "asked": 0, "seen": 0, "event": threading.Event(), "start": time.time(),
-            "searches": 0, "pages": 0, "now": "", "running": 0, "model": 0, "n": 0, "run_start": 0, "run_base": None, "run_last": None, "told": False}
+            "searches": 0, "pages": 0, "unread": 0, "now": "", "running": 0, "model": 0, "n": 0, "run_start": 0, "run_base": None, "run_last": None, "told": False}
 
 
 def question(user, chat, msgs, text_of):
@@ -206,22 +206,24 @@ def _wait(t, gone):
             _set(t, "quick", "no answer")
 
 
-def after(t):
-    """Called when the tool is done. Returns the note for the model."""
+def after(t, unread=False):
+    """Called when the tool is done (unread: it was a page that didn't open). Returns the note for the model."""
     with _lock:
         t["running"] = max(0, t["running"] - 1)
+        t["unread"] += unread
         run = _long_run(t) if t["run_start"] and not t["running"] else None
         if run:
             t["searches"], t["pages"], t["run_start"] = t["searches"] + run[1]["searches"], t["pages"] + run[1]["pages"], 0
         first, t["told"] = not t["told"], True
         if t["depth"] == "quick":
             return (f"[Quick search: {t['searches']} of {QUICK_SEARCHES} searches and {t['pages']} of {QUICK_PAGES} pages used. "
-                    "As soon as the sources so far agree on the answer, stop and answer; don't look for more confirmation.]")
+                    "As soon as the sources so far agree on the answer, stop and answer; don't look for more confirmation. Link only pages you opened where you can: Reach marks the others \"not opened\".]")
         if first:
             return ("[Deep search: use different sources and phrasings, and check each important fact in two independent sources. "
-                    "Open the pages you rely on: a search result's few lines aren't a source you have read. Once that is done, stop and answer.]")
-        if t["searches"] >= 4 and t["pages"] * 3 < t["searches"]:
-            return (f"[Deep search: {t['searches']} searches, but only {t['pages']} page{'' if t['pages'] == 1 else 's'} read. Before you search more or answer, "
+                    "Open the pages you rely on: a search result's few lines aren't a source you have read, and Reach marks every linked page that wasn't opened. Once that is done, stop and answer.]")
+        if t["searches"] >= 4 and (t["pages"] - t["unread"]) * 3 < t["searches"]:
+            read = t["pages"] - t["unread"]
+            return (f"[Deep search: {t['searches']} searches, but only {read} page{'' if read == 1 else 's'} read. Before you search more or answer, "
                     "open the most important results and read what they say themselves.]")
     return ""
 

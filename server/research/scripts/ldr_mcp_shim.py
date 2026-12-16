@@ -101,13 +101,22 @@ _fix_descriptions()
 # Each search and page is noted in a small file as it starts; the Reach page shows it (app/depth.py reads it).
 PROGRESS = "/scripts/progress.json"
 _done = {"searches": 0, "pages": 0}
+_opened = []            # [time, address] of the pages read, the newest 300: the server marks sources nobody opened
+
+
+_now = {}
 
 
 def _note(kind, where, what):
     _done[kind] += 1
+    _now.update(kind=kind, where=where, what=str(what)[:200])
+    _save()
+
+
+def _save():
     try:
         with open(PROGRESS + ".tmp", "w", encoding="utf-8") as f:
-            json.dump({**_done, "kind": kind, "where": where, "what": str(what)[:200], "at": time.time()}, f)
+            json.dump({**_done, **_now, "at": time.time(), "opened": _opened[-300:]}, f)
         os.replace(PROGRESS + ".tmp", PROGRESS)
     except OSError:
         pass
@@ -127,7 +136,11 @@ def _watch_progress():
     @functools.wraps(fetch)
     def fetch_page(self, url, *args, **kwargs):
         _note("pages", "", url)
-        return fetch(self, url, *args, **kwargs)
+        got = fetch(self, url, *args, **kwargs)
+        if isinstance(got, dict) and got.get("status") == "success" and got.get("content"):
+            _opened.append([time.time(), str(url)])
+            _save()
+        return got
 
     BaseSearchEngine.run, ContentFetcher.fetch = run, fetch_page
 

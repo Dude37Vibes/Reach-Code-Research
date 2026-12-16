@@ -151,6 +151,7 @@
   async function offerAddons() {
     const a = (await addons()).find((x) => x.offer);
     if (!a || document.querySelector('#rc-info .rc-card.info')) return;
+    if (document.getElementById('reach-depth')) { setTimeout(offerAddons, 30000); return; }   // not during a web search
     info('Optional add-on: ' + a.name, `<p>${esc(a.description)}</p><p class="why">Needs: ${esc(a.needs)}</p>
       <div class="btns"><button class="yes" data-o="install">Install (${kb(a.size)})</button><button class="no" data-o="no">No thanks</button></div>
       <p class="why">You can install it later with the Reach App button at the top of the chat.</p>`);
