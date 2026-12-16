@@ -1316,7 +1316,7 @@ def log_tool(user, chat, tool, params, raw_response, before=()):
     if tool in depth.LONG_RUNS:                     # the pages the long run read (noted by ldr_mcp_shim.py)
         path = nbcore.nb_dir(user, chat)
         nbcore.ensure(path, chat_name(user, chat), chat)
-        for one in nbcore.read_json(depth.PROGRESS, {}).get("opened") or []:
+        for one in nbcore.glance(depth.PROGRESS, {}).get("opened") or []:
             if one not in before:
                 nbcore.log_opened(path, tool, one[1])
     if tool.startswith("browser_browser_") and tool not in SEARCH_TOOLS:    # where the browser ended up, also after a click
@@ -2481,7 +2481,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                         self._depth = None
                         return self.send_json({"plain_text_response": said})
                 if tool in depth.LONG_RUNS:
-                    self._opened_before = nbcore.read_json(depth.PROGRESS, {}).get("opened") or ()
+                    self._opened_before = nbcore.glance(depth.PROGRESS, {}).get("opened") or ()
                 if is_web_tool(tool):
                     TAINT[(user, chat)] = True
                 if tool and needs_ctx(tool):

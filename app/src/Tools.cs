@@ -68,8 +68,8 @@ namespace ReachCode
             var info = new FileInfo(path);
             var bytes = File.ReadAllBytes(path);
             if (Text.LooksBinary(bytes)) return ToolResult.Ok(path + " is a binary file (" + info.Length.ToString("N0") + " bytes); it can't be shown as text.");
-            bool bom, crlf;
-            var text = Text.ReadText(path, out bom, out crlf);
+            bool crlf; Encoding enc;
+            var text = Text.ReadText(path, out enc, out crlf);
             var lines = text.Split('\n');
             int offset = Math.Max(1, Json.Int(a, "offset", 1)), limit = Math.Max(1, Math.Min(4000, Json.Int(a, "limit", 2000)));
             var sb = new StringBuilder();
@@ -104,16 +104,18 @@ namespace ReachCode
         {
             var path = Resolve(Json.Str(a, "path"), project);
             var content = Json.Str(a, "content", "");
-            bool existed = File.Exists(path), bom = false, crlf = false;
+            bool existed = File.Exists(path), crlf = false;
+            Encoding enc = new UTF8Encoding(false);
             string old = "";
             if (existed)
             {
-                old = Text.ReadText(path, out bom, out crlf);
+                old = Text.ReadText(path, out enc, out crlf);
                 int crlfCount = Count(old, "\r\n"), lfCount = Count(old, "\n");
                 if (crlfCount * 2 > lfCount && !content.Contains("\r\n")) content = content.Replace("\n", "\r\n");
             }
             cp.Before(path);
-            Text.WriteText(path, content, bom);
+            Text.WriteText(path, content, enc);
+            cp.After(path);
             var r = ToolResult.Ok((existed ? "Replaced " : "Created ") + path + " (" + content.Split('\n').Length + " lines).");
             r.Display = Json.D("kind", "diff", "path", path, "old", Text.Cap(old, 150000), "new", Text.Cap(content, 150000), "created", !existed);
             return r;
@@ -127,8 +129,8 @@ namespace ReachCode
             var newText = Json.Str(a, "new_text", "");
             bool all = Json.Bool(a, "replace_all", false);
             if (oldText.Length == 0) return ToolResult.Err("old_text is empty. Give the exact text to replace.");
-            bool bom, crlf;
-            var text = Text.ReadText(path, out bom, out crlf);
+            bool crlf; Encoding enc;
+            var text = Text.ReadText(path, out enc, out crlf);
             int count = Count(text, oldText);
             // the model writes \n; a file may use \r\n (or a mix): try the file's line endings when the text as given doesn't match
             if (count == 0 && crlf && !oldText.Contains("\r\n") && oldText.Contains("\n"))
@@ -149,7 +151,8 @@ namespace ReachCode
             if (count > 1 && !all) return ToolResult.Err("old_text appears " + count + " times in " + path + ". Add more surrounding lines so it is unique, or set replace_all to true.");
             cp.Before(path);
             var result = all ? text.Replace(oldText, newText) : text.Substring(0, idx) + newText + text.Substring(idx + oldText.Length);
-            Text.WriteText(path, result, bom);
+            Text.WriteText(path, result, enc);
+            cp.After(path);
             int line = text.Substring(0, idx).Count(c => c == '\n') + 1;
             var r = ToolResult.Ok("Edited " + path + " (" + (all ? count + " places" : "at line " + line) + ").");
             r.Display = Json.D("kind", "diff", "path", path, "old", oldText, "new", newText, "line", line);
@@ -594,6 +597,26 @@ namespace ReachCode
             if (OnChange != null) OnChange(ch);
         }
 
+        /// <summary>Remembers what the file looked like after the change, so that Undo can tell whether the user edited it since.</summary>
+        public void After(string path)
+        {
+            try { var sha = Text.FileSha(path); lock (Changes) { var c = Newest(path); if (c != null) c["sha"] = sha; } }
+            catch (Exception e) { Log.W("checkpoint: " + e.Message); }
+        }
+        Dictionary<string, object> Newest(string path)
+        {
+            return Changes.LastOrDefault(c => !Json.Bool(c, "undone", false) && string.Equals(Json.Str(c, "path"), path, StringComparison.OrdinalIgnoreCase));
+        }
+        string KeepUsers(string path)
+        {
+            var c = Newest(path);
+            var sha = c == null ? null : Json.Str(c, "sha", "");
+            if (string.IsNullOrEmpty(sha) || !File.Exists(path) || Text.FileSha(path) == sha) return "";
+            var copy = Path.Combine(Dir, "yours-" + Text.RandomId(4) + "-" + Path.GetFileName(path));
+            File.Copy(path, copy);
+            return " You had changed this file yourself since; that version is kept as " + copy + ".";
+        }
+
         // The list of changes sits beside their backups, for after a restart.
         string ListFile { get { return Path.Combine(Paths.Checkpoints, SessionId, "changes.json"); } }
         public void Save()
@@ -615,6 +638,7 @@ namespace ReachCode
                 if (i < 0) return "That change was not found.";
                 var target = Changes[i];
                 var path = Json.Str(target, "path");
+                var kept = KeepUsers(path);   // if this fails, nothing is undone
                 // undo this change and any later change to the same file, newest first
                 for (int j = Changes.Count - 1; j >= i; j--)
                 {
@@ -625,7 +649,7 @@ namespace ReachCode
                     c["undone"] = true;
                     if (OnChange != null) OnChange(c);
                 }
-                return "Undone: " + path;
+                return "Undone: " + path + kept;
             }
         }
 
@@ -635,8 +659,9 @@ namespace ReachCode
             lock (Changes) list = Changes.Where(c => Json.Int(c, "turn", -1) == turn && !Json.Bool(c, "undone", false)).ToList();
             if (list.Count == 0) return "Nothing to undo in that step.";
             var first = list.GroupBy(c => Json.Str(c, "path").ToLowerInvariant()).Select(g => g.First()).ToList();
-            foreach (var c in first) Undo(Json.Str(c, "id"));
-            return "Undid " + first.Count + " file(s).";
+            var kept = "";
+            foreach (var c in first) { var r = Undo(Json.Str(c, "id")); int at = r.IndexOf(" You had changed", StringComparison.Ordinal); if (at >= 0) kept += "\n" + Json.Str(c, "path") + ":" + r.Substring(at); }
+            return "Undid " + first.Count + " file(s)." + kept;
         }
     }
 }

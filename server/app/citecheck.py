@@ -92,7 +92,7 @@ class Sources:
                         self.read.add(core(old.group(1)))       # the page itself, as it was saved
             for s in nbcore.read_jsonl(os.path.join(folder, "searches.jsonl")):
                 self.seen.update(core(r.get("link")) for r in s.get("results") or [] if isinstance(r, dict) and r.get("link"))
-        except OSError:
+        except (OSError, ValueError):                           # an unreadable log doesn't end an answer
             pass
         for m in msgs or []:
             if isinstance(m, dict) and m.get("role") in ("tool", "user"):

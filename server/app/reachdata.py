@@ -6,6 +6,8 @@ so a half-written file is never read.
 import paths  # noqa: E402
 import json, os, re, secrets, sqlite3, threading, time
 
+import nbcore
+
 DATA = paths.DATA
 DB = os.path.join(DATA, "reach.db")
 _lock = threading.Lock()
@@ -29,11 +31,7 @@ def _pid(pid):
 
 
 def _read(path, default):
-    try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return default
+    return nbcore.read_json(path, default)
 
 
 def _write(path, obj):
@@ -238,7 +236,7 @@ def page_list(user):
     d = _pages_dir(user)
     out = []
     for pid in (os.listdir(d) if os.path.isdir(d) else []):
-        meta = _read(os.path.join(d, pid, "meta.json"), None)
+        meta = nbcore.glance(os.path.join(d, pid, "meta.json"), None)
         if meta:
             out.append(meta)
     out.sort(key=lambda m: m.get("updated", ""), reverse=True)
@@ -266,7 +264,7 @@ def proj_list(user):
     d = _proj_dir(user)
     out = []
     for pid in (os.listdir(d) if os.path.isdir(d) else []):
-        meta = _read(os.path.join(d, pid, "meta.json"), None)
+        meta = nbcore.glance(os.path.join(d, pid, "meta.json"), None)
         if meta:
             out.append(meta)
     out.sort(key=lambda m: m.get("name", "").lower())
@@ -581,13 +579,13 @@ def catalog_save(tools, client="chat"):
             desc = " ".join(str(f.get("description") or "").split())
             out.append({"name": f["name"], "description": desc[:400]})
     out.sort(key=lambda t: t["name"])
-    if _read(_catalog_path(client), None) != out:
+    if nbcore.glance(_catalog_path(client), None) != out:
         with _lock:
             _write(_catalog_path(client), out)
 
 
 def catalog_load(client="chat"):
-    return _read(_catalog_path(client), [])
+    return nbcore.glance(_catalog_path(client), [])
 
 
 # ======================= skills =======================

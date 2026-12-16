@@ -375,16 +375,21 @@ namespace ReachCode
             var command = tool == "run_command" ? Json.Str(args, "command", "") : null;
             if (tool == "run_command" && d.V == Verdict.Allow && Permissions.IsRisky(command))
                 d = new Decision(Verdict.Ask, "This command could delete, overwrite, send or change something important, so it always asks.");
-            if (tool == "map_run" && chat.Mode == "acceptEdits" && d.V == Verdict.Ask && MapBuilder.OnlySteps(Json.Str(args, "code", "")))
+            if (tool == "map_run" && chat.Mode == "acceptEdits" && d.V == Verdict.Ask && d.Reason == null && MapBuilder.OnlySteps(Json.Str(args, "code", "")))
                 d = new Decision(Verdict.Allow, null);   // only the add-on's building functions: shown live and undone with Ctrl+Z
             if (chat.Mode == "plan" && d.V == Verdict.Ask && (tool == "run_command" || Permissions.MapTools.Contains(tool) || Permissions.EditTools.Contains(tool)))
                 d = new Decision(Verdict.Deny, "Plan mode is on: only reading and read-only commands. Present your plan to the user; they switch the mode to Ask or Accept edits when they agree.");
+            if (d.V == Verdict.Ask && settings.ProjectAllow.Count + settings.ProjectDirectories.Count > 0 && settings.Broken == null && ProjectRules(chat, settings, project))
+            {
+                d = Permissions.Decide(tool, args, chat.Mode, project, settings, chat.Allow);
+                if (d.V == Verdict.Allow && command != null && Permissions.IsRisky(command)) d = new Decision(Verdict.Ask, "This command could delete, overwrite, send or change something important, so it always asks.");
+            }
             if (d.V == Verdict.Deny) return ToolResult.Err(d.Reason ?? "Not allowed.");
             if (d.V == Verdict.Ask)
             {
                 var answer = Ask(chat, tool, args, project, d.Reason);
                 if (answer == "deny") return ToolResult.Err("The user said no to this. Don't try it again in another way; ask them what they would like instead.");
-                if (answer == "always" && command != null && Permissions.ReadOnlyCommand(command)) chat.Allow.Add("run_command(" + command + ")");
+                if (answer == "always" && command != null && Permissions.ReadOnlyCommand(command)) chat.Allow.Add(Permissions.AlwaysKey(args, project));
             }
             long epoch = Interlocked.Read(ref stopEpoch);
             chat.Cp.Turn = chat.Turn;
@@ -432,6 +437,19 @@ namespace ReachCode
                 r.Text = head.Trim() + "\n\n---\n" + r.Text;
             }
             return r;
+        }
+
+        /// <summary>The project's own settings file wants to allow things. Shown once, with everything it would allow; "no" counts until the app restarts.</summary>
+        bool ProjectRules(Chat chat, Settings settings, string project)
+        {
+            lock (hooksDenied) if (hooksDenied.Contains(settings.ProjectKey)) return false;
+            var p = new Pending { Id = "p" + Text.RandomId(6), Chat = chat.Id, Tool = "project settings" };
+            p.Show = Json.D("kind", "tool", "tool", "this project's own rules", "args", Json.D("file", Settings.ProjectFile(project), "allow without asking", settings.ProjectAllow, "extra folders", settings.ProjectDirectories),
+                "reason", "This project's own settings file wants to allow the following without asking. Say yes only if you trust where the project comes from.");
+            var answer = WaitFor(p);
+            if (answer == "allow" || answer == "always") { settings.ApproveProject(); return true; }
+            lock (hooksDenied) hooksDenied.Add(settings.ProjectKey);
+            return false;
         }
 
         string Ask(Chat chat, string tool, Dictionary<string, object> args, string project, string reason)
@@ -489,8 +507,8 @@ namespace ReachCode
             if (!File.Exists(path)) return ToolResult.Err("No such file: " + path + ". Use write_file to create a new file.");
             var edits = Json.Arr(a, "edits").OfType<Dictionary<string, object>>().ToList();
             if (edits.Count == 0) return ToolResult.Err("No edits given.");
-            bool bom, crlf;
-            var original = Text.ReadText(path, out bom, out crlf);
+            bool crlf; System.Text.Encoding enc;
+            var original = Text.ReadText(path, out enc, out crlf);
             var text = original;
             for (int i = 0; i < edits.Count; i++)
             {
@@ -509,7 +527,8 @@ namespace ReachCode
                 text = all ? text.Replace(o, n) : ReplaceFirst(text, o, n);
             }
             cp.Before(path);
-            Text.WriteText(path, text, bom);
+            Text.WriteText(path, text, enc);
+            cp.After(path);
             var r = ToolResult.Ok("Made " + edits.Count + " edit(s) in " + path + ".");
             r.Display = Json.D("kind", "diff", "path", path, "old", Text.Cap(original, 150000), "new", Text.Cap(text, 150000));
             return r;

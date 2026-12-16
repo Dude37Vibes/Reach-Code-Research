@@ -47,7 +47,7 @@ def wording(text):
 
 
 def default(user):
-    v = nbcore.read_json(FILE, {}).get(user.lower())
+    v = nbcore.glance(FILE, {}).get(user.lower())
     return v if v in CHOICES else "ask"
 
 
@@ -55,7 +55,7 @@ def set_default(user, value):
     if value not in CHOICES:
         return
     with _lock:
-        d = nbcore.read_json(FILE, {})
+        d = nbcore.start_over(FILE, {})
         d[user.lower()] = value
         nbcore.write_json(FILE, d)
 
@@ -124,7 +124,7 @@ def _set(t, value, why):
 
 def _long_run(t):
     """What a long research run is doing, from the notes of ldr_mcp_shim.py: its searches and pages since it started."""
-    p = nbcore.read_json(PROGRESS, {})
+    p = nbcore.glance(PROGRESS, {})
     try:
         if not p:
             return t["run_last"]            # being written just now
@@ -191,7 +191,7 @@ def before(user, chat, tool, params, gone=lambda: False):
         t["running"] += 1
         t["now"] = _what(tool, params)
         if tool in LONG_RUNS:
-            p = nbcore.read_json(PROGRESS, {})
+            p = nbcore.glance(PROGRESS, {})
             t["run_last"], t["run_start"], t["run_base"] = None, time.time(), {k: p.get(k, 0) for k in ("searches", "pages")}
     return None, t
 

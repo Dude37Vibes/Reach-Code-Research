@@ -532,7 +532,7 @@ def _sb_name(user, chat):
 
 def _sb_touch(name):
     with _sb_lock:
-        st = nbcore.read_json(SB_STATE, {})
+        st = nbcore.start_over(SB_STATE, {})
         st[name] = time.time()
         nbcore.write_json(SB_STATE, st)
 
@@ -546,10 +546,10 @@ def sb_cleanup():
     if code != 0:
         return
     with _sb_lock:
-        st = nbcore.read_json(SB_STATE, {})
+        st = nbcore.start_over(SB_STATE, {})
         now_t = time.time()
         for name in out.decode().split():
-            if now_t - st.get(name, 0) > SB_IDLE:
+            if now_t - st.setdefault(name, now_t) > SB_IDLE:
                 _docker(["rm", "-f", name], 60)
                 st.pop(name, None)
         nbcore.write_json(SB_STATE, st)

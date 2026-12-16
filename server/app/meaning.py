@@ -35,7 +35,7 @@ _lock, _run, _queue, _engine = threading.Lock(), threading.RLock(), {}, {}
 
 
 def is_on():
-    return bool(nbcore.read_json(SWITCH, {}).get("on")) and os.path.isfile(MODEL) and os.path.isfile(LLAMA)
+    return bool(nbcore.glance(SWITCH, {}).get("on")) and os.path.isfile(MODEL) and os.path.isfile(LLAMA)
 
 
 # ---------- switching on: the one download ----------

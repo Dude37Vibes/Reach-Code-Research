@@ -33,8 +33,8 @@ CHECK_EVERY = 6 * 3600
 RETRY_EVERY = 1800        # after a failed check
 IDLE_SECONDS = 600
 APPROVED_IDLE = 30        # an admin clicked Install: only long enough to not cut a chat between two of its steps
-INSTALL_LIMIT = 900       # an installer that works stops this process long before this
-STATE = {"checked": 0, "offered": None, "file": None, "error": None, "state": "", "approved": False, "addons": [], "started": 0, "tried": None}
+INSTALLER = []            # the running installer. It downloads what changed first and only then stops this process, so it can take long
+STATE = {"checked": 0, "offered": None, "file": None, "error": None, "state": "", "approved": False, "addons": [], "tried": None}
 LOCK = threading.Lock()
 
 
@@ -257,9 +257,9 @@ def install(log):
     if not f or not os.path.isfile(f):
         return False
     log(f"update: installing Reach Server {STATE['offered']}")
-    STATE.update(state="installing", started=time.time(), tried=STATE["offered"], approved=False)
+    STATE.update(state="installing", tried=STATE["offered"], approved=False, before=last_result())
     flags = 0x00000008 | 0x00000200   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: it outlives the gateway
-    subprocess.Popen([f, "/update"], creationflags=flags, close_fds=True)
+    INSTALLER[:] = [subprocess.Popen([f, "/update"], creationflags=flags, close_fds=True)]
     return True
 
 
@@ -277,6 +277,11 @@ def failed_before(version):
     return bool(r and r.get("ok") is False and r.get("to") == version)
 
 
+def by_itself():
+    """True when the downloaded version will be installed without a click."""
+    return mode() == "auto" and not failed_before(STATE["offered"]) and STATE["tried"] != STATE["offered"]
+
+
 def page_html(esc, admin):
     """The Updates section of the account page."""
     v = installed_version()
@@ -292,15 +297,16 @@ def page_html(esc, admin):
         out.append(f"<p>Installing Reach Server {esc(STATE['offered'])}. Reach restarts in a moment.</p>")
     elif not numbered():
         out.append("<p>This copy has no version number, so it doesn't update itself.</p>")
-    elif m == "off":
+    elif m == "off" and not STATE["approved"]:
         out.append("<p>Updates are off.</p>")
     elif st == "downloading":
         out.append(f"<p>Downloading Reach Server {esc(STATE['offered'])}.</p>")
     elif st == "ready":
         out.append(f"<p>Reach Server {esc(STATE['offered'])} is downloaded and checked. "
                    + ("It installs as soon as no work is running." if STATE["approved"] else
-                      "It didn't start on this PC last time, so it isn't installed again by itself." if failed_before(STATE["offered"])
-                      else "It installs the next time nobody is using Reach." if m == "auto" else "") + "</p>")
+                      "It installs the next time nobody is using Reach." if by_itself() else
+                      "It didn't start on this PC last time, so it isn't installed again by itself." if failed_before(STATE["offered"]) else
+                      "Installing it didn't work last time, so it isn't tried again by itself." if STATE["tried"] == STATE["offered"] else "") + "</p>")
     elif st == "failed":
         out.append(f"<p>The last update failed: {esc(STATE['error'] or '')}</p>")
     elif STATE["checked"]:
@@ -326,21 +332,22 @@ def page_html(esc, admin):
 def step(idle, log):
     """One pass of the loop."""
     if STATE["state"] == "installing":
-        if time.time() - STATE["started"] >= INSTALL_LIMIT:
-            STATE.update(state="failed", checked=time.time(), error="the installer didn't finish. Click Install now to try again after the next check, "
-                                                                    "or run the installer from the latest release yourself.")
-            log("update: the installer didn't stop Reach within 15 minutes")
+        if not INSTALLER or INSTALLER[0].poll() is None:
+            return
+        # it has ended and this process still runs, so nothing was installed
+        r = last_result()
+        why = r.get("error") if r and r != STATE.get("before") and r.get("ok") is False else None
+        STATE.update(state="failed", checked=time.time(), error=(why or f"the installer ended without installing (code {INSTALLER[0].poll()})")[:300])
+        log("update:", STATE["error"])
         return
     m = mode()
-    if m == "off" or not numbered():
+    if (m == "off" and not STATE["approved"]) or not numbered():
         return
     if time.time() - STATE["checked"] >= (RETRY_EVERY if STATE["state"] == "failed" else CHECK_EVERY):
         check(log)
     if STATE["state"] != "ready":
         return
-    # a version whose installer already failed here is not started again by itself
-    by_itself = m == "auto" and not failed_before(STATE["offered"]) and STATE["tried"] != STATE["offered"]
-    if (STATE["approved"] and idle(APPROVED_IDLE)) or (by_itself and idle(IDLE_SECONDS)):
+    if (STATE["approved"] and idle(APPROVED_IDLE)) or (by_itself() and idle(IDLE_SECONDS)):
         try:
             install(log)
         except OSError as e:

@@ -147,29 +147,40 @@ namespace ReachCode
         }
         public static bool LooksBinary(byte[] data)
         {
+            if (Utf16(data)) return false;
             int n = Math.Min(data.Length, 8000);
             for (int i = 0; i < n; i++) if (data[i] == 0) return true;
             return false;
         }
-        public static Encoding Detect(byte[] data, out bool bom)
+        static bool Utf16(byte[] d) { return d.Length >= 2 && ((d[0] == 0xFF && d[1] == 0xFE) || (d[0] == 0xFE && d[1] == 0xFF)); }
+        /// <summary>The file's own encoding, with its byte order mark if it has one. What isn't valid UTF-8 is in this PC's Windows code page.</summary>
+        public static Encoding Detect(byte[] data)
         {
-            bom = data.Length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF;
-            if (data.Length >= 2 && data[0] == 0xFF && data[1] == 0xFE) { bom = true; return Encoding.Unicode; }
-            return new UTF8Encoding(false);
+            if (Utf16(data)) return new UnicodeEncoding(data[0] == 0xFE, true);
+            if (data.Length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) return new UTF8Encoding(true);
+            try { new UTF8Encoding(false, true).GetCharCount(data); return new UTF8Encoding(false); }
+            catch (DecoderFallbackException) { return Encoding.Default; }
         }
-        public static string ReadText(string path, out bool bom, out bool crlf)
+        public static string ReadText(string path, out Encoding enc, out bool crlf)
         {
             var bytes = File.ReadAllBytes(path);
-            var enc = Detect(bytes, out bom);
-            var s = enc.GetString(bytes);
-            if (s.Length > 0 && s[0] == '﻿') s = s.Substring(1);
+            if (LooksBinary(bytes)) throw new IOException(path + " is a binary file, so it can't be changed as text.");
+            enc = Detect(bytes);
+            int skip = enc.GetPreamble().Length;   // Detect only returns an encoding with a mark when the file has it
+            var s = enc.GetString(bytes, skip, bytes.Length - skip);
             crlf = s.Contains("\r\n");
             return s;
         }
-        public static void WriteText(string path, string content, bool bom)
+        /// <summary>Writes in the file's own encoding; as UTF-8 when the new text has letters that encoding can't hold.</summary>
+        public static void WriteText(string path, string content, Encoding enc)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
-            File.WriteAllText(path, content, new UTF8Encoding(bom));
+            if (enc.GetString(enc.GetBytes(content)) != content) enc = new UTF8Encoding(false);
+            File.WriteAllText(path, content, enc);
+        }
+        public static string FileSha(string path)
+        {
+            using (var h = SHA256.Create()) return BitConverter.ToString(h.ComputeHash(File.ReadAllBytes(path))).Replace("-", "");
         }
         public static string Sha(string s)
         {

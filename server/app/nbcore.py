@@ -9,7 +9,7 @@ Layout:  <data>\\notebook\\<user>\\<chat>\\
 Shared notebooks anyone can continue from live in <data>\\notebook\\_shared\\<id>\\.
 """
 import paths  # noqa: E402
-import json, os, re, sqlite3, threading, time
+import json, os, re, shutil, sqlite3, threading, time
 
 ROOT = os.environ.get("REACH_NOTEBOOK_ROOT") or paths.NOTEBOOK
 SHARED = "_shared"
@@ -62,11 +62,57 @@ def now():
     return time.strftime("%Y-%m-%d %H:%M")
 
 
+def _read_all(path):
+    """The file's text, or None when there is no such file. A file in use is tried again for half a second; then this
+    raises, because a caller that took it for empty would write that back over the real one."""
+    for wait in (.05, .15, .3, 0):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+        except UnicodeDecodeError:
+            _keep_bad(path)
+            raise
+        except OSError:
+            if not wait:
+                raise
+            time.sleep(wait)
+
+
+def _keep_bad(path):
+    """A copy of a damaged file (the first one found stays)."""
+    if not os.path.exists(path + ".bad"):
+        shutil.copyfile(path, path + ".bad")
+
+
 def read_json(path, default):
+    """default only when there is no file; an unreadable or damaged one raises."""
+    text = _read_all(path)
+    if text is None:
+        return default
     try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
+        return json.loads(text)
+    except ValueError as e:
+        _keep_bad(path)
+        raise ValueError(f"{os.path.basename(path)} is damaged; a copy is kept as {os.path.basename(path)}.bad ({e})") from e
+
+
+def glance(path, default):
+    """read_json for lists and searches over many items, where one damaged file must not hide the rest, and for files whose
+    loss doesn't matter (preferences, caches, progress). Never write its result back."""
+    try:
+        return read_json(path, default)
     except (OSError, ValueError):
+        return default
+
+
+def start_over(path, default):
+    """For small files that only hold preferences, caches or times and are written back: a damaged one starts over (its
+    .bad copy stays). One that is in use raises, so it is never overwritten."""
+    try:
+        return read_json(path, default)
+    except ValueError:
         return default
 
 
@@ -85,17 +131,13 @@ def write_json(path, data):
 
 def read_jsonl(path):
     out = []
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        out.append(json.loads(line))
-                    except ValueError:
-                        pass
-    except OSError:
-        pass
+    for line in (_read_all(path) or "").split("\n"):
+        line = line.strip()
+        if line:
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                _keep_bad(path)   # the other lines still count
     return out
 
 
@@ -324,7 +366,7 @@ def list_notebooks(user, include_shared=True, here=None, hide_private=False):
             continue
         for n in names:
             p = os.path.join(base, n)
-            meta = read_json(os.path.join(p, "meta.json"), None)
+            meta = glance(os.path.join(p, "meta.json"), None)
             if meta is None:
                 continue
             if hide_private and meta.get("private_to_chat") and p != here:
@@ -525,7 +567,7 @@ def book_texts(user, here=None):
     db = reindex(user)
     rows = db.execute("select book, kind, ref, body from docs where owner = ?", (safe_id(user, "local"),)).fetchall()
     db.close()
-    private = {b: read_json(os.path.join(b, "meta.json"), {}).get("private_to_chat") for b in {r[0] for r in rows}}
+    private = {b: glance(os.path.join(b, "meta.json"), {"private_to_chat": True}).get("private_to_chat") for b in {r[0] for r in rows}}
     return [(book, kind, ref, c) for book, kind, ref, body in rows if not private[book] or book == here for c in meaning.chunks(body)]
 
 
@@ -542,7 +584,7 @@ def search_meaning(user, query, rank, limit=15, here=None):
         if (book, kind, ref) in seen:
             continue
         seen.add((book, kind, ref))
-        meta = read_json(os.path.join(book, "meta.json"), {})
+        meta = glance(os.path.join(book, "meta.json"), {})
         out.append({"notebook": meta.get("name", os.path.basename(book)), "notebook_id": os.path.basename(book), "kind": kind, "ref": ref,
                     "snippet": " ".join(text.split())[:300]})
         if len(out) >= limit:
@@ -564,7 +606,7 @@ def search_all(user, query, limit=15, here=None):
         (match, owner, limit * 5)).fetchall()
     out = []
     for book, kind, ref, snip, _ in rows:
-        meta = read_json(os.path.join(book, "meta.json"), {})
+        meta = glance(os.path.join(book, "meta.json"), {})
         if meta.get("private_to_chat") and book != here:
             continue
         if len(out) >= limit:

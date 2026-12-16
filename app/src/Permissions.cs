@@ -29,14 +29,6 @@ namespace ReachCode
         // The map builder's tools that start a program, run Python in Blender or write files (map_view only looks).
         public static readonly HashSet<string> MapTools = new HashSet<string> { "map_start", "map_run", "map_export", "map_compile" };
 
-        // Read-only commands that never need approval.
-        static readonly Regex SafeCommand = new Regex(
-            @"^\s*(git\s+(status|log|diff|show|rev-parse|ls-files|blame)\b.*|git\s+remote(\s+-v)?|git\s+branch(\s+(-a|-r|-v|-vv|--all|--remotes|--list|--show-current))*|" +
-            @"(Get-ChildItem|gci|ls|dir|Get-Content|gc|cat|type|Get-Item|Test-Path|Resolve-Path|Get-Location|pwd|" +
-            @"Select-String|Measure-Object|Get-Command|where\.exe|Get-Date|whoami|hostname|" +
-            @"node\s+(-v|--version)|python\s+(-V|--version)|npm\s+(-v|--version|ls|list)|dotnet\s+--(info|version)|git\s+--version)\b.*)\s*$",
-            RegexOptions.IgnoreCase);
-
         // What auto mode stops and asks about.
         static readonly Regex[] Risky = {
             new Regex(@"\b(Remove-Item|ri|rm|rmdir|rd|del|erase)\b", RegexOptions.IgnoreCase),
@@ -55,29 +47,23 @@ namespace ReachCode
 
         /// <summary>2.0: commands that could delete, overwrite, send or change something important always ask.</summary>
         public static bool IsRisky(string command) { foreach (var rx in Risky) if (rx.IsMatch(command ?? "")) return true; return false; }
-        // Anything that can hold a second command, or send output to a file.
-        static readonly Regex Compound = new Regex(@"[\r\n;&|<>$(){}@`]");
-        // Options that make a reading git command write a file or start a program.
-        static readonly Regex GitActs = new Regex(@"\s[""']*(--ou|--ext-d|--textc|-c\b)", RegexOptions.IgnoreCase);
-        public static bool IsSafe(string command)
+        /// <summary>"Always allow" is offered only for commands on the reading list (they can still ask, for example in a folder with
+        /// unusual Git settings). It counts for this chat, this exact text and this folder.</summary>
+        public static bool ReadOnlyCommand(string command) { return !IsRisky(command) && ReadCommand.Text(command); }
+        public static string AlwaysKey(Dictionary<string, object> args, string project)
         {
-            command = (command ?? "").Trim();
-            return !Compound.IsMatch(command) && SafeCommand.IsMatch(command) && !(command.StartsWith("git", StringComparison.OrdinalIgnoreCase) && GitActs.IsMatch(command));
+            return "run_command(" + Json.Str(args, "command", "") + ") in " + Tools.Resolve(Json.Str(args, "cwd", "."), project).TrimEnd('\\').ToLowerInvariant();
         }
-        static readonly Regex WriteLike = new Regex(@"[>]|\b(Set-Content|Add-Content|Out-File|New-Item|ni|Copy-Item|cp|copy|Move-Item|mv|move|Rename-Item|ren|mkdir|md|" +
-            @"git\s+(add|commit|merge|pull|stash|tag|cherry-pick|revert|switch|checkout|init|clone|apply|am)|npm\s+(i|install|ci|uninstall|update|run)|pip\s+install|dotnet\s+(add|new|build|publish|run)|Invoke-WebRequest|iwr|curl|wget|Start-Process)\b", RegexOptions.IgnoreCase);
-        /// <summary>"Always allow" is offered only for commands that read and don't change anything.</summary>
-        public static bool ReadOnlyCommand(string command) { return !IsRisky(command) && !WriteLike.IsMatch(command ?? "") && !Compound.IsMatch((command ?? "").Trim()) && !GitActs.IsMatch(command ?? ""); }
 
         public static string Specifier(string tool, Dictionary<string, object> args, string project)
         {
             if (tool == "run_command") return Json.Str(args, "command", "");
-            if (EditTools.Contains(tool)) return Tools.Resolve(Json.Str(args, "path", ""), project);
+            if (EditTools.Contains(tool) || tool == "read_file" || tool == "view_image") return Tools.Resolve(Json.Str(args, "path", ""), project);
             if (tool.StartsWith("computer_")) return tool.Substring(9);
             return "";
         }
 
-        static bool RuleMatches(string rule, string tool, string spec)
+        internal static bool RuleMatches(string rule, string tool, string spec)
         {
             rule = (rule ?? "").Trim();
             if (rule.Length == 0) return false;
@@ -87,8 +73,8 @@ namespace ReachCode
             var names = new List<string> { name };
             var lower = name.ToLowerInvariant();
             if (lower == "bash" || lower == "powershell" || lower == "command") names.Add("run_command");
-            if (lower == "edit" || lower == "write") { names.Add("edit_file"); names.Add("write_file"); }
-            if (lower == "read") names.Add("read_file");
+            if (lower == "edit" || lower == "write" || EditTools.Contains(lower)) names.AddRange(EditTools);   // a rule for one way of changing a file covers all
+            if (lower == "read" || lower == "read_file") { names.Add("read_file"); names.Add("view_image"); }
             if (lower == "computer") names.AddRange(ComputerTools);
             if (lower == "web") return tool.StartsWith("web_") || tool.StartsWith("browser_") || tool.StartsWith("page_");
             if (lower.StartsWith("mcp__") && tool.StartsWith(name + "__", StringComparison.OrdinalIgnoreCase)) return true;   // a whole MCP server
@@ -132,10 +118,24 @@ namespace ReachCode
             if (tool == "run_command" && Regex.IsMatch(spec, @"ReachCode|\\\.reach\\settings\.json", RegexOptions.IgnoreCase) && mode != "bypass")
                 return new Decision(Verdict.Ask, "This command mentions Reach App's own files.");
 
+            bool acts = EditTools.Contains(tool) || MapTools.Contains(tool) || ComputerTools.Contains(tool) || tool == "run_command" || tool.StartsWith("mcp__");
             foreach (var r in settings.Deny) if (RuleMatches(r, tool, spec)) return new Decision(Verdict.Deny, "Blocked by the rule " + r + ".");
             if (mode != "bypass")
                 foreach (var r in settings.AskRules) if (RuleMatches(r, tool, spec)) return new Decision(Verdict.Ask, "The rule " + r + " says to ask.");
-            foreach (var r in settings.Allow.Concat(sessionAllow)) if (RuleMatches(r, tool, spec)) return new Decision(Verdict.Allow, null);
+            if (acts && settings.Broken != null)
+                return new Decision(Verdict.Ask, "Reach can't read the settings file " + settings.Broken + ", so its rules don't count. Until it is put right, everything asks.");
+            if (mode == "plan" && EditTools.Contains(tool))
+                return new Decision(Verdict.Deny, "Plan mode is on: don't change files yet. Finish researching, then present your plan to the user.");
+            if (mode != "bypass")
+            {
+                // Git starts programs named in its own folder, also from commands that only read.
+                if (EditTools.Contains(tool) && Regex.IsMatch(spec, @"\\(\.git|git~\d+)(\\|$)", RegexOptions.IgnoreCase))
+                    return new Decision(Verdict.Ask, "This changes Git's own files. Git can start programs named there.");
+                if (mode == "plan" && (tool == "run_command" || MapTools.Contains(tool)))
+                    return new Decision(tool == "run_command" && ReadCommand.IsFree(args, project, settings) ? Verdict.Allow : Verdict.Ask, null);   // allow rules don't widen Plan mode
+            }
+            foreach (var r in settings.Allow) if (RuleMatches(r, tool, spec)) return new Decision(Verdict.Allow, null);
+            if (tool == "run_command" && sessionAllow.Contains(AlwaysKey(args, project))) return new Decision(Verdict.Allow, null);
 
             if (MapTools.Contains(tool)) return new Decision(Verdict.Ask, null);
             // tools of MCP servers on this PC can do anything their program does: treat them like commands
@@ -158,19 +158,15 @@ namespace ReachCode
                         foreach (var rx in Risky) if (rx.IsMatch(spec)) return new Decision(Verdict.Ask, "Auto mode stops here: this command could delete, overwrite, send or change something important.");
                     return new Decision(Verdict.Allow, null);
                 case "plan":
-                    if (EditTools.Contains(tool))
-                        return new Decision(Verdict.Deny, "Plan mode is on: don't change files yet. Finish researching, then present your plan with exit_plan_mode.");
-                    if (tool == "run_command" && IsSafe(spec)) return new Decision(Verdict.Allow, null);
-                    if (tool == "computer_screenshot") return new Decision(Verdict.Allow, null);
-                    return new Decision(Verdict.Ask, null);
+                    return new Decision(tool == "computer_screenshot" ? Verdict.Allow : Verdict.Ask, null);
                 case "acceptEdits":
                     if (EditTools.Contains(tool))
                         return InsideAllowed(spec, project, settings.AdditionalDirectories) ? new Decision(Verdict.Allow, null)
                             : new Decision(Verdict.Ask, "This file is outside the project folder.");
-                    if (tool == "run_command" && IsSafe(spec)) return new Decision(Verdict.Allow, null);
+                    if (tool == "run_command" && ReadCommand.IsFree(args, project, settings)) return new Decision(Verdict.Allow, null);
                     return new Decision(Verdict.Ask, null);
                 default: // ask
-                    if (tool == "run_command" && IsSafe(spec)) return new Decision(Verdict.Allow, null);
+                    if (tool == "run_command" && ReadCommand.IsFree(args, project, settings)) return new Decision(Verdict.Allow, null);
                     return new Decision(Verdict.Ask, null);
             }
         }
@@ -203,6 +199,10 @@ namespace ReachCode
         public string DefaultMode = "ask";
         public List<string> Allow = new List<string>(), AskRules = new List<string>(), Deny = new List<string>(), AdditionalDirectories = new List<string>();
         public string Server;
+        public string Broken;                                         // a settings file that is there but can't be read
+        // What the project's own settings file would allow: counts only after the user has seen it (a project can come from anyone).
+        public List<string> ProjectAllow = new List<string>(), ProjectDirectories = new List<string>();
+        public string ProjectKey;
         public bool SelfCheck = true;                                 // "selfCheck": false switches the automatic checks off
         public class Hook { public string Event, Matcher, Command, Source; }
         public List<Hook> Hooks = new List<Hook>();                    // 2.1: none unless a settings file lists some
@@ -215,6 +215,25 @@ namespace ReachCode
             try { return File.Exists(f) ? Json.Obj(File.ReadAllText(f)) : null; } catch { return null; }
         }
 
+        static string ApprovedFile { get { return Path.Combine(Paths.Roaming, "project-rules-approved.json"); } }
+        static List<string> Approved()
+        {
+            try { return Json.Arr(Json.Obj(File.ReadAllText(ApprovedFile)), "approved").Select(x => Convert.ToString(x)).ToList(); } catch { return new List<string>(); }
+        }
+        /// <summary>The user has seen this project's own rules and said yes to exactly these.</summary>
+        public void ApproveProject()
+        {
+            var a = Approved();
+            if (!a.Contains(ProjectKey)) a.Add(ProjectKey);
+            try { Directory.CreateDirectory(Paths.Roaming); File.WriteAllText(ApprovedFile, Json.Write(Json.D("approved", a))); } catch (Exception e) { Log.W("project rules: " + e.Message); }
+            UseProject();
+        }
+        void UseProject()
+        {
+            Allow.AddRange(ProjectAllow); AdditionalDirectories.AddRange(ProjectDirectories);
+            ProjectAllow.Clear(); ProjectDirectories.Clear();
+        }
+
         public static Settings Load(string project)
         {
             var s = new Settings();
@@ -222,16 +241,20 @@ namespace ReachCode
             if (!string.IsNullOrEmpty(project)) files.Add(ProjectFile(project));
             foreach (var f in files)
             {
+                bool own = f == UserFile;
                 var d = ReadFile(f);
-                if (d == null) continue;
-                s.DefaultMode = Json.Str(d, "defaultMode", s.DefaultMode);
-                s.Server = Json.Str(d, "server", s.Server);
+                if (d == null) { if (File.Exists(f) && s.Broken == null) s.Broken = f; continue; }
+                if (own)
+                {
+                    s.DefaultMode = Json.Str(d, "defaultMode", s.DefaultMode);
+                    s.Server = Json.Str(d, "server", s.Server);
+                }
                 s.SelfCheck = Json.Bool(d, "selfCheck", s.SelfCheck);
                 var perms = Json.Sub(d, "permissions") ?? d;
-                s.Allow.AddRange(Json.Arr(perms, "allow").Select(x => Convert.ToString(x)));
+                (own ? s.Allow : s.ProjectAllow).AddRange(Json.Arr(perms, "allow").Select(x => Convert.ToString(x)));
                 s.AskRules.AddRange(Json.Arr(perms, "ask").Select(x => Convert.ToString(x)));
                 s.Deny.AddRange(Json.Arr(perms, "deny").Select(x => Convert.ToString(x)));
-                s.AdditionalDirectories.AddRange(Json.Arr(perms, "additionalDirectories").Select(x => Convert.ToString(x)));
+                (own ? s.AdditionalDirectories : s.ProjectDirectories).AddRange(Json.Arr(perms, "additionalDirectories").Select(x => Convert.ToString(x)));
                 var hk = Json.Sub(d, "hooks");
                 if (hk != null)
                     foreach (var ev in new[] { "PreToolUse", "PostToolUse" })
@@ -242,6 +265,12 @@ namespace ReachCode
                         }
             }
             if (!Permissions.Modes.Contains(s.DefaultMode)) s.DefaultMode = "ask";
+            if (s.ProjectAllow.Count + s.ProjectDirectories.Count > 0)
+            {
+                using (var sha = System.Security.Cryptography.SHA256.Create())
+                    s.ProjectKey = BitConverter.ToString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(project).TrimEnd('\\').ToLowerInvariant() + "\n" + Json.Write(s.ProjectAllow) + "\n" + Json.Write(s.ProjectDirectories)))).Replace("-", "");
+                if (Approved().Contains(s.ProjectKey)) s.UseProject();
+            }
             return s;
         }
 

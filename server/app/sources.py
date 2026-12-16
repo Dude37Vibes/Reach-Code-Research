@@ -189,7 +189,7 @@ CACHE = os.path.join(paths.DATA, "polyhaven.json")
 
 def catalogue():
     """Poly Haven's list of assets, asked for once a day."""
-    d = nbcore.read_json(CACHE, {})
+    d = nbcore.glance(CACHE, {})
     if d.get("assets") and time.time() - d.get("at", 0) < 86400:
         return d["assets"]
     try:

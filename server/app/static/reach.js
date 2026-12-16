@@ -8,6 +8,7 @@
   const HDR = { 'X-Reach': '1', 'Content-Type': 'application/json' };
   const CONFIG_KEYS = { config: 'LlamaUi.config', overrides: 'LlamaUi.userOverrides' };
   let user = null, db = null, state = null, busy = false, lastActivePush = 0, epoch = null, stopped = false;
+  const tab = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
   const api = async (path, opts = {}) => {
     const r = await fetch('/reach/api/' + path, { credentials: 'same-origin', ...opts, headers: { ...HDR, ...(opts.headers || {}) } });
@@ -309,6 +310,32 @@
   // Another tab signed out, or someone signed in again: this tab's picture of the chats is old and must not be used.
   const EPOCH = 'reach.sync.epoch';
   const live = () => !!epoch && localStorage.getItem('reach.user') === user && localStorage.getItem(EPOCH) === epoch;
+  // All tabs of a browser share the chats and the saved state, so one tab syncs at a time. The lease runs out by itself when
+  // its tab is closed or crashes. (navigator.locks needs https, which a home server doesn't have.)
+  const LEASE = 'reach.sync.lease', LEASE_MS = 30000;
+  const leaseOf = () => { try { return JSON.parse(localStorage.getItem(LEASE) || 'null') || {}; } catch (e) { return {}; } };
+  const mine = () => { const l = leaseOf(); return l.tab === tab && l.until > Date.now(); };
+  const extend = () => { if (!mine()) throw new Error('another tab took over'); localStorage.setItem(LEASE, JSON.stringify({ tab, until: Date.now() + LEASE_MS })); };
+  async function lease() {
+    const l = leaseOf();
+    if (l.tab && l.tab !== tab && l.until > Date.now() && l.until < Date.now() + 2 * LEASE_MS) return false;
+    localStorage.setItem(LEASE, JSON.stringify({ tab, until: Date.now() + LEASE_MS }));
+    await new Promise((r) => setTimeout(r, 60));   // two tabs at the same moment: the last one to write has it
+    return mine();
+  }
+  const release = () => { if (leaseOf().tab === tab) localStorage.removeItem(LEASE); };
+  // A page that goes away ends its lease, and starts nothing after that ("hidden" comes after "pagehide" and would save once more).
+  let leaving = false;
+  window.addEventListener('pagehide', () => { leaving = true; release(); });
+  window.addEventListener('pageshow', () => { leaving = false; });
+  const savedState = () => {
+    let st = null;
+    try { st = JSON.parse(localStorage.getItem(stateKey()) || 'null'); } catch (e) {}
+    st = { convs: {}, revs: {}, hashes: {}, ...(st || {}) };
+    // a state saved by an earlier version has no message marks: compare with the account once more
+    for (const k of Object.values(st.convs)) if (k.base === undefined) { k.base = k.sigBase; k.full = (k.sig || '').startsWith(k.sigBase + '|') ? k.sig.slice(k.sigBase.length + 1) : ''; }
+    return st;
+  };
   const newId = () => {
     const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
     const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
@@ -317,6 +344,7 @@
 
   // Puts the account's version of a chat on this device. Messages that only this device has are kept as a second chat.
   async function adopt(id, lm) {
+    extend();
     const data = await api('sync/conv?id=' + encodeURIComponent(id));
     if (!data || !data.conversation) return false;
     const theirs = new Map((data.messages || []).map((m) => [m.id, m]));
@@ -363,6 +391,7 @@
       // known but gone from this device: it was deleted here, and push tells the account (start() forgets `known` after a sign-in)
       if (known && (known.lm >= lm || !(await T('conversations').get(id)))) continue;
       if (!(await adopt(id, lm))) continue;
+      saveState();
       changed = true;
     }
     for (const kind of ['groups', 'config', 'overrides']) {
@@ -388,7 +417,7 @@
     }
     saveState();
     if (changed) {
-      if (initial && !sessionStorage.getItem('reach.reloaded')) { sessionStorage.setItem('reach.reloaded', '1'); location.reload(); return; }
+      if (initial && !sessionStorage.getItem('reach.reloaded')) { sessionStorage.setItem('reach.reloaded', '1'); stopped = true; location.reload(); return; }   // the new page goes on; this one must not start a save
       notice(initial ? 'Your chats were loaded from your account.' : 'Chats were updated on another device.');
     }
   }
@@ -414,9 +443,12 @@
       messages = messages || await msgsOf(c.id);
       const base = (known && known.lm) || 0;
       const stamp = Math.max(c.lastModified || 0, base + 1);
+      extend();
       const r = await api('sync/conv', { method: 'PUT', body: JSON.stringify({ conversation: c, messages, stamp, base }) });
       if (r.conflict) {
-        if (await adopt(c.id, r.lm)) notice('A chat was changed on another device too. If both had new messages, yours are in a second chat.');
+        const other = savedState().convs[c.id];
+        if (other && other.lm >= r.lm) state.convs[c.id] = other;   // another tab of this browser saved it: nothing to fetch
+        else if (await adopt(c.id, r.lm)) notice('A chat was changed on another device too. If both had new messages, yours are in a second chat.');
         all = false;
       } else state.convs[c.id] = inStep(stamp, c, messages);
       if (isActive) lastActivePush = Date.now();
@@ -425,6 +457,7 @@
     for (const id of Object.keys(state.convs)) {
       if (ids.has(id) || await T('conversations').get(id)) continue;
       if (!live()) return false;
+      extend();
       await api('sync/conv?id=' + encodeURIComponent(id), { method: 'DELETE' }); delete state.convs[id]; saveState();
     }
     const groups = await T('groups').toArray();
@@ -448,11 +481,16 @@
   }
 
   async function guarded(fn, ...a) {
-    if (busy || stopped) return;
-    if (!live()) { stopped = true; notice('You signed out or in again in another tab.'); return; }
+    if (busy || stopped || leaving) return false;
+    if (!live()) { stopped = true; notice('You signed out or in again in another tab.'); return false; }
     busy = true;
-    try { await fn(...a); } catch (e) { if (e.message !== 'signed out') { console.warn('[reach sync]', e); status('Sync problem: ' + e.message); } }
-    finally { busy = false; }
+    try { if (!(await lease())) return false; state = savedState(); await fn(...a); return true; }
+    catch (e) { if (e.message !== 'signed out') { console.warn('[reach sync]', e); status('Sync problem: ' + e.message); } return true; }
+    finally { release(); busy = false; }
+  }
+  // the same, but waits for its turn
+  async function inTurn(fn, ...a) {
+    for (let i = 0; i < 40 && !stopped; i++) { if (await guarded(fn, ...a)) return; await new Promise((r) => setTimeout(r, 250)); }
   }
 
   async function signOut() {
@@ -462,6 +500,10 @@
       for (let i = 0; busy && i < 300; i++) await new Promise((r) => setTimeout(r, 100));
       try {
         if (busy) throw new Error('the last save is still running');
+        let turn = false;
+        for (let i = 0; !turn && i < 140; i++) { turn = await lease(); if (!turn) await new Promise((r) => setTimeout(r, 250)); }
+        if (!turn) throw new Error('another tab is still saving');
+        state = savedState();
         let saved = false;
         for (let i = 0; i < 4 && !saved; i++) saved = await push(true);
         if (!saved) throw new Error('a chat is still changing');
@@ -470,11 +512,13 @@
       } catch (e) {
         console.warn('[reach]', e);
         localStorage.setItem(EPOCH, epoch);
+        release();
         stopped = false;
         if (e.message !== 'signed out') alert('Your chats could not be saved to your account, so you are still signed in. Try again in a moment.\n\n' + e.message);
         return;
       }
       localStorage.removeItem(stateKey());
+      release();
       for (const k of Object.values(CONFIG_KEYS)) localStorage.removeItem(k);
       localStorage.removeItem('reach.user');
       sessionStorage.removeItem('reach.reloaded');
@@ -490,7 +534,7 @@
     new MutationObserver(paintModel).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
     db = await openDb();
     const prev = localStorage.getItem('reach.user');
-    state = JSON.parse(localStorage.getItem(stateKey()) || 'null') || { convs: {}, revs: {}, hashes: {} };
+    state = savedState();
     if (prev && prev !== user) {
       // another account used this browser: its chats stay in that account, not here
       await wipeLocal();
@@ -498,18 +542,14 @@
       state = { convs: {}, revs: {}, hashes: {} };
     }
     epoch = localStorage.getItem(EPOCH);
-    if (prev !== user || !epoch || !(await T('conversations').count())) {
-      // Signed in afresh, or the browser lost its chats: what was known before says nothing about deleted chats.
-      if (prev !== user || !(await T('conversations').count())) state = { convs: {}, revs: {}, hashes: {} };
-      epoch = newId(); localStorage.setItem(EPOCH, epoch);
-    }
-    // a state saved by an earlier version has no message marks: compare with the account once more
-    for (const k of Object.values(state.convs)) if (k.base === undefined) { k.base = k.sigBase; k.full = (k.sig || '').startsWith(k.sigBase + '|') ? k.sig.slice(k.sigBase.length + 1) : ''; }
+    const lost = Object.keys(state.convs).length > 0 && !(await T('conversations').count());
+    if (prev !== user || lost) state = { convs: {}, revs: {}, hashes: {} };   // signed in afresh, or the browser lost its chats: what was known before says nothing about deleted chats
+    if (prev !== user || lost || !epoch) { epoch = newId(); localStorage.setItem(EPOCH, epoch); }
     // first sign-in on this browser keeps its existing chats and saves them to the account
     localStorage.setItem('reach.user', user);
     saveState();
-    await guarded(pull, true);
-    await guarded(push, false);
+    await inTurn(pull, true);
+    await inTurn(push, false);
     setInterval(() => guarded(push, false), 5000);
     setInterval(() => guarded(pull, false), 20000);
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') guarded(push, true); else guarded(pull, false); });
@@ -631,7 +671,7 @@
           ev.preventDefault();
           seen();
           // fetch the new chat into this browser first, so the page can open it after the reload
-          try { await pull(false); } catch (e) { console.warn('[reach]', e); }
+          await inTurn(pull, false);
           location.hash = n.link.replace(/^\/#/, '#');
           location.reload();
         };
