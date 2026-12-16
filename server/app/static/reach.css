@@ -1,0 +1,159 @@
+/* Reach theme: dark only, Apple-like. Near-black, raised greys, hairline borders, one blue accent,
+   generous rounded corners, no background images, no glows. Light mode renders the same dark values. */
+html, html.dark, html:not(.dark) {
+  color-scheme: dark;
+  --reach-glow: #0A84FF;
+  --reach-glow-soft: rgba(10, 132, 255, .18);
+  --reach-amber: #0A84FF;
+  --surface-page: #0B0B0D;
+  --surface-muted: #1C1C1E;
+  --surface-emphasis: #2C2C2E;
+  --surface-selected: #2C2C2E;
+  --surface-raised: #1C1C1E;
+  --surface-lifted: #2C2C2E;
+  --surface-glass: rgba(28, 28, 30, .92);
+  --surface-code: #1C1C1E;
+  --fg-default: #F5F5F7;
+  --fg-muted: #98989D;
+  --fg-code: #F5F5F7;
+  --fg-on-action: #FFFFFF;
+  --fg-info: #0A84FF;
+  --line-default: rgba(255, 255, 255, .08);
+  --line-field: rgba(255, 255, 255, .12);
+  --line-control: rgba(255, 255, 255, .08);
+  --line-focus: #0A84FF;
+  --edge-rest: rgba(255, 255, 255, .08);
+  --edge-focus: rgba(255, 255, 255, .16);
+  --edge-ambient: rgba(255, 255, 255, .04);
+  --edge-raised: rgba(255, 255, 255, .08);
+  --action-primary: #0A84FF;
+  --action-primary-hover: #409CFF;
+  --action-quiet: #98989D;
+  --action-quiet-hover: #F5F5F7;
+  --action-ghost-hover: #2C2C2E;
+  --field-background: #1C1C1E;
+  --fill-info: #0A84FF;
+  --fill-warning: #FF9F0A;
+  --elevation-ring: rgba(10, 132, 255, .35);
+  --sidebar-background: #141416;
+  --chat-form-sheet-fill: #1C1C1E;
+  --user-bubble-background: #0A84FF;
+  --reach-font: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+}
+
+/* plain near-black page: no image behind messages or over the conversation */
+html, html:not(.dark), html.dark { background: #0B0B0D; }
+html body, html:not(.dark) body, html.dark body { background: #0B0B0D; font-family: var(--reach-font); }
+
+/* focus rings */
+textarea:focus-visible, input:focus-visible { box-shadow: 0 0 0 2px rgba(10, 132, 255, .55) !important; }
+::selection { background: rgba(10, 132, 255, .35); }
+* { scrollbar-color: rgba(255, 255, 255, .16) transparent; }
+
+/* empty chat: the REACH logo as text instead of "Hello there" */
+#reach-hero { display: block; margin: 0 auto 28px; text-align: center; background: none; box-shadow: none; filter: none; }
+#reach-hero::before { content: "REACH"; display: block; font: 300 clamp(40px, 8vw, 64px)/1 "Bahnschrift Light", "Bahnschrift", "Segoe UI Light", "Segoe UI", sans-serif;
+  font-stretch: semi-expanded; letter-spacing: .42em; padding-left: .42em; color: #F5F5F7; }
+.reach-hero-text { font-size: 0 !important; height: 0; margin: 0 !important; overflow: hidden; }
+
+/* model name */
+.reach-model-name { color: #0A84FF !important; text-shadow: none; }
+/* the model's name is shown as "Reach Research/Code" whichever name the server reports (reach.js sets data-reach-model) */
+.reach-model-name[data-reach-model] { font-size: 0 !important; }
+.reach-model-name[data-reach-model]::after { content: attr(data-reach-model); font-size: var(--reach-model-size, 14px); }
+
+/* settings set by Reach updates */
+.reach-managed { opacity: .6; cursor: not-allowed !important; }
+.reach-managed-note { display: block; margin-top: 4px; font: 11.5px/1.3 var(--reach-font); color: #98989D; }
+
+/* account menu */
+#reach-menu { position: fixed; top: 10px; right: 14px; z-index: 60; font: 13px/1.3 var(--reach-font); }
+#reach-menu-btn { background: #1C1C1E; color: #F5F5F7; border: 1px solid rgba(255, 255, 255, .08); border-radius: 999px; padding: 5px 14px; cursor: pointer; }
+#reach-menu-btn:hover { background: #2C2C2E; }
+#reach-menu-list { position: absolute; right: 0; margin-top: 8px; min-width: 210px; background: #1C1C1E; color: #F5F5F7; border: 1px solid rgba(255, 255, 255, .08); border-radius: 16px; padding: 6px; box-shadow: 0 16px 40px rgba(0, 0, 0, .55); }
+#reach-menu-list a { display: block; padding: 8px 12px; color: #F5F5F7; text-decoration: none; border-radius: 10px; }
+#reach-menu-list a:hover { background: #2C2C2E; }
+#reach-sync-status { padding: 6px 12px 2px; color: #98989D; font-size: 11px; }
+#reach-notice { position: fixed; top: 48px; right: 14px; z-index: 60; background: #1C1C1E; color: #F5F5F7; border: 1px solid rgba(255, 255, 255, .08); padding: 10px 14px; border-radius: 16px; font: 13px var(--reach-font); box-shadow: 0 12px 32px rgba(0, 0, 0, .5); }
+#reach-notice button { margin-left: 8px; background: #0A84FF; color: #fff; border: 0; border-radius: 999px; padding: 4px 12px; cursor: pointer; }
+
+/* "waiting for the model" note while a message is queued */
+#reach-wait { position: fixed; left: 50%; bottom: 112px; transform: translateX(-50%); z-index: 60; max-width: min(92vw, 640px);
+  padding: 10px 18px; border-radius: 999px; font-size: 13px; line-height: 1.4; color: #F5F5F7;
+  background: #1C1C1E; border: 1px solid rgba(255, 255, 255, .08); box-shadow: 0 10px 30px rgba(0, 0, 0, .5); }
+#reach-wait b { color: #F5F5F7; font-weight: 600; }
+#reach-wait .dot { display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: #0A84FF; vertical-align: 1px;
+  animation: reach-pulse 1.2s ease-in-out infinite; }
+@keyframes reach-pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+/* files made in the sandbox: documents as download buttons, charts as framed pictures */
+a[href*="/reach/notebook/"][href*="/file/"] { display: inline-flex; align-items: center; gap: 7px; margin: 3px 4px 3px 0; padding: 7px 14px;
+  border-radius: 12px; border: 1px solid rgba(255, 255, 255, .08); background: #1C1C1E; color: #F5F5F7 !important;
+  text-decoration: none !important; font-size: 13.5px; font-weight: 500; }
+a[href*="/reach/notebook/"][href*="/file/"]:hover { background: #2C2C2E; }
+a[href*="/reach/notebook/"][href*="/file/"]::before { content: "⬇"; font-size: 13px; color: #0A84FF; }
+a[href*="/reach/notebook/"][href*=".docx"]::before { content: "W"; font-weight: 700; color: #0A84FF; }
+a[href*="/reach/notebook/"][href*=".xlsx"]::before, a[href*="/reach/notebook/"][href*=".csv"]::before { content: "X"; font-weight: 700; color: #30D158; }
+a[href*="/reach/notebook/"][href*=".pptx"]::before { content: "P"; font-weight: 700; color: #FF9F0A; }
+a[href*="/reach/notebook/"][href*=".pdf"]::before { content: "PDF"; font-size: 10.5px; font-weight: 700; color: #FF453A; }
+img[src*="/reach/notebook/"][src*="/file/"] { max-width: min(100%, 760px); height: auto; border-radius: 16px; background: #fff;
+  border: 1px solid rgba(255, 255, 255, .08); display: block; margin: 8px 0; }
+/* note while an attached Office file is read */
+#reach-filenote { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); z-index: 9999; padding: 9px 16px;
+  border-radius: 999px; background: #1C1C1E; color: #F5F5F7; font-size: 13px; box-shadow: 0 10px 30px rgba(0,0,0,.5);
+  border: 1px solid rgba(255, 255, 255, .08); max-width: 80vw; }
+#reach-filenote.error { border-color: rgba(255, 69, 58, .6); color: #FF6961; }
+/* live pages: card + working preview in the answer, and the side panel */
+a.reach-page-card { display: inline-flex; align-items: center; gap: 8px; padding: 9px 16px; margin: 4px 0; border-radius: 14px;
+  background: #1C1C1E; border: 1px solid rgba(255, 255, 255, .08); color: #F5F5F7 !important; text-decoration: none !important; font-weight: 600; }
+a.reach-page-card:hover { background: #2C2C2E; }
+.reach-page-preview { display: block; margin: 6px 0 12px; }
+.reach-page-preview iframe { display: block; width: 100%; height: 420px; border: 1px solid rgba(255, 255, 255, .08); border-radius: 16px; background: #fff; }
+.reach-page-actions { display: flex; gap: 14px; align-items: center; margin-top: 6px; font-size: 13px; }
+.reach-page-actions button { padding: 5px 12px; border-radius: 999px; border: 1px solid rgba(255, 255, 255, .12); background: #1C1C1E; color: #F5F5F7; cursor: pointer; }
+#reach-panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(48vw, 900px); z-index: 9998; display: flex; flex-direction: column;
+  background: #141416; border-left: 1px solid rgba(255, 255, 255, .08); box-shadow: -12px 0 40px rgba(0,0,0,.5); }
+#reach-panel .bar { display: flex; align-items: center; gap: 10px; padding: 10px 14px; color: #F5F5F7; font-size: 14px; border-bottom: 1px solid rgba(255, 255, 255, .08); }
+#reach-panel .bar .t { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#reach-panel .bar a, #reach-panel .bar button { color: #0A84FF; background: none; border: 0; font-size: 18px; cursor: pointer; text-decoration: none; }
+#reach-panel iframe { flex: 1; width: 100%; border: 0; background: #fff; }
+html.reach-panel-open body > div:first-of-type { margin-right: min(48vw, 900px); }
+
+/* project picker */
+#reach-proj-dlg { position: fixed; inset: 0; z-index: 10000; background: rgba(0,0,0,.55); display: flex; align-items: center; justify-content: center; }
+#reach-proj-dlg .box { background: #1C1C1E; color: #F5F5F7; border: 1px solid rgba(255,255,255,.08); border-radius: 20px; padding: 22px 24px; width: min(420px, 92vw); max-height: 80vh; overflow: auto; box-shadow: 0 24px 60px rgba(0,0,0,.6); }
+#reach-proj-dlg h3 { margin: 0 0 6px; font-size: 17px; font-weight: 600; }
+#reach-proj-dlg p { margin: 0 0 12px; font-size: 13px; color: #98989D; }
+#reach-proj-dlg label { display: flex; gap: 8px; align-items: center; padding: 6px 0; cursor: pointer; }
+#reach-proj-dlg .row { display: flex; gap: 10px; align-items: center; margin-top: 16px; }
+#reach-proj-dlg .row span { flex: 1; }
+#reach-proj-dlg .row a { color: #0A84FF; font-size: 13px; }
+#reach-proj-dlg button { padding: 7px 16px; border-radius: 999px; border: 1px solid rgba(255,255,255,.12); background: #2C2C2E; color: #F5F5F7; cursor: pointer; }
+#reach-proj-dlg button.ok { background: #0A84FF; border-color: #0A84FF; color: #fff; }
+/* numbered source markers */
+a.reach-cite { display: inline-flex; align-items: center; justify-content: center; min-width: 1.35em; height: 1.35em; padding: 0 .3em;
+  margin: 0 .1em; border-radius: 999px; font-size: .72em; font-weight: 600; line-height: 1; vertical-align: .35em; text-decoration: none !important;
+  color: #fff !important; background: #0A84FF; box-shadow: none; }
+a.reach-cite:hover { background: #409CFF; }
+/* notices from scheduled tasks */
+#reach-notices { position: fixed; right: 16px; bottom: 16px; z-index: 2147483000; display: grid; gap: 8px; max-width: min(420px, 92vw); }
+.reach-notice { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 16px; font-size: 14px; color: #F5F5F7;
+  background: #1C1C1E; border: 1px solid rgba(255, 255, 255, .08); box-shadow: 0 12px 32px rgba(0, 0, 0, .55); }
+.reach-notice .t { flex: 1; }
+.reach-notice .go { color: #0A84FF; font-weight: 600; cursor: pointer; }
+.reach-notice .x { background: none; border: 0; color: #98989D; font-size: 18px; cursor: pointer; padding: 0 2px; }
+/* memory waiting for the user's OK */
+.reach-mem .keep, .reach-mem .drop { border: 0; border-radius: 999px; padding: 5px 12px; cursor: pointer; font-size: 13px; }
+.reach-mem .keep { background: #0A84FF; color: #fff; font-weight: 600; }
+.reach-mem .drop { background: #2C2C2E; color: #F5F5F7; border: 1px solid rgba(255, 255, 255, .08); }
+
+/* ---------- the page self-test banner ---------- */
+#reach-selftest { position: fixed; top: 0; left: 0; right: 0; z-index: 10000; background: #FF453A; color: #fff; padding: 7px 14px; font-size: 13px; text-align: center; }
+
+/* the user's own messages: solid blue bubble, white text, no sheen (same as the app) */
+.chat-message-user-bubble { background-color: #0A84FF !important; background-image: none !important; color: #fff; }
+.chat-message-user-bubble .markdown-content, .chat-message-user-bubble .markdown-content * { color: #fff; }
+
+/* Reach's system message isn't shown as a card at the top of a chat . It is still sent as before,
+   and it still shows while being edited (the card then has no .markdown-system-content). */
+.chat-message:has(.markdown-system-content) { display: none !important; }
+

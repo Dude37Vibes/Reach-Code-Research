@@ -1,0 +1,202 @@
+{
+  "_note": "Template: reach-server.ps1 fills in the {{...}} values and leaves out the needs_docker entries when Docker isn't available, then writes <data>\\settings\\mcp.json.",
+  "mcpServers": {
+    "web": {
+      "command": "{{DOCKER}}",
+      "args": [
+        "exec",
+        "-i",
+        "-u",
+        "1000",
+        "-e",
+        "LDR_LLM_PROVIDER=llamacpp",
+        "-e",
+        "LDR_LLM_LLAMACPP_URL=http://host.docker.internal:{{GATEWAY_PORT}}/v1",
+        "-e",
+        "LDR_LLM_LLAMACPP_API_KEY",
+        "-e",
+        "LDR_LLM_MODEL=model",
+        "-e",
+        "LDR_LLM_LOCAL_CONTEXT_WINDOW_SIZE={{CONTEXT}}",
+        "-e",
+        "LDR_LLM_REQUEST_TIMEOUT=3600",
+        "-e",
+        "LDR_SEARCH_TOOL=searxng",
+        "-e",
+        "LDR_LANGGRAPH_AGENT_MAX_ITERATIONS=100",
+        "-e",
+        "LDR_LANGGRAPH_AGENT_MAX_SUB_ITERATIONS=20",
+        "-e",
+        "LDR_LANGGRAPH_AGENT_MAX_SUBAGENT_WORKERS=1",
+        "-e",
+        "LDR_LANGGRAPH_AGENT_SUBAGENT_TIMEOUT_SECONDS=14400",
+        "-e",
+        "LDR_SEARCH_FETCH_MAX_PER_TOPIC=10",
+        "-e",
+        "LDR_SEARCH_ENGINE_WEB_TAVILY_API_KEY",
+        "-e",
+        "LDR_SEARCH_ENGINE_WEB_EXA_API_KEY",
+        "-e",
+        "LDR_SEARCH_ENGINE_WEB_SERPER_API_KEY",
+        "-e",
+        "LDR_SEARCH_ENGINE_WEB_GUTENBERG_AGENT_ENABLED=true",
+        "-e",
+        "LDR_SEARCH_ENGINE_WEB_OPENLIBRARY_AGENT_ENABLED=true",
+        "-e",
+        "LDR_SEARCH_ENGINE_WEB_STACKEXCHANGE_AGENT_ENABLED=true",
+        "-e",
+        "LDR_SEARCH_ENGINE_WEB_PUBCHEM_AGENT_ENABLED=true",
+        "-e",
+        "LDR_SEARCH_ENGINE_WEB_ZENODO_AGENT_ENABLED=true",
+        "{{LDR}}",
+        "/scripts/run-ldr-mcp.sh"
+      ],
+      "timeout_ms": 14400000,
+      "needs_docker": true
+    },
+    "page": {
+      "command": "{{DOCKER}}",
+      "args": [
+        "exec",
+        "-i",
+        "-u",
+        "1000",
+        "{{LDR}}",
+        "/scripts/run-fetch-mcp.sh"
+      ],
+      "timeout_ms": 120000,
+      "needs_docker": true
+    },
+    "pdf": {
+      "command": "{{DOCKER}}",
+      "args": [
+        "exec",
+        "-i",
+        "-u",
+        "1000",
+        "{{LDR}}",
+        "/scripts/run-pdf-mcp.sh"
+      ],
+      "timeout_ms": 180000,
+      "needs_docker": true
+    },
+    "browser": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "-I",
+        "{{APP}}\\browser_proxy.py"
+      ],
+      "timeout_ms": 300000,
+      "needs_docker": true
+    },
+    "notebook": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "-I",
+        "{{APP}}\\reach_mcp.py",
+        "notebook"
+      ],
+      "timeout_ms": 60000
+    },
+    "files": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "-I",
+        "{{APP}}\\reach_mcp.py",
+        "files"
+      ],
+      "timeout_ms": 60000
+    },
+    "image": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "-I",
+        "{{APP}}\\reach_mcp.py",
+        "image"
+      ],
+      "timeout_ms": 120000
+    },
+    "archive": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "-I",
+        "{{APP}}\\reach_mcp.py",
+        "archive"
+      ],
+      "timeout_ms": 180000
+    },
+    "reddit": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "-I",
+        "{{APP}}\\reach_mcp.py",
+        "reddit"
+      ],
+      "timeout_ms": 180000
+    },
+    "jobs": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "-I",
+        "{{APP}}\\reach_mcp.py",
+        "jobs"
+      ],
+      "timeout_ms": 60000
+    },
+    "code": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "-I",
+        "{{APP}}\\reach_mcp.py",
+        "code"
+      ],
+      "timeout_ms": 420000,
+      "needs_docker": true
+    },
+    "pages": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "-I",
+        "{{APP}}\\reach_mcp.py",
+        "pages"
+      ],
+      "timeout_ms": 60000
+    },
+    "memory": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "-I",
+        "{{APP}}\\reach_mcp.py",
+        "memory"
+      ],
+      "timeout_ms": 30000
+    },
+    "chats": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "-I",
+        "{{APP}}\\reach_mcp.py",
+        "chats"
+      ],
+      "timeout_ms": 60000
+    },
+    "tools": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "-I",
+        "{{APP}}\\reach_mcp.py",
+        "tools"
+      ],
+      "timeout_ms": 30000
+    },
+    "skills": {
+      "command": "{{PYTHON}}",
+      "args": [
+        "-I",
+        "{{APP}}\\reach_mcp.py",
+        "skills"
+      ],
+      "timeout_ms": 30000
+    }
+  }
+}

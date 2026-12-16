@@ -1,0 +1,110 @@
+<p align="center">
+  <img src="brand/reach-logo.svg" alt="Reach" width="600">
+</p>
+
+# Reach
+
+**A research and coding agent that runs at home, with its own client.**
+
+Reach gives you the kind of workflow you get from cloud-based coding agents that work directly on your own computer: it reads, edits and runs files in your project on the machine you are working on. The difference is that nothing leaves your house. One computer on your home network is the server: it runs the model and the agent. Every other device on your network can then use it for research or coding.
+
+## Two files in every release
+
+| File | Install it on | What it is |
+|---|---|---|
+| `Reach-Server-Setup-x.y.z.exe` | the one PC that runs the model (ideally the one with the best NVIDIA graphics card) | **Reach Server**: the model, its tools, saved chats and notebooks, and the web page every device opens |
+| `Reach-App-Setup-x.y.z.exe` | each Windows computer you code on | **Reach App**: the desktop app that lets the agent read, edit and run files in your project on that computer |
+
+Each release also has `manifest.json`, which lists the size and SHA-256 of both files.
+
+## Two ways to use it
+
+- **Research**: just a browser. Open `http://<server-pc>:8080` on any phone, tablet or computer at home, sign in, and ask. Reach searches the web, reads pages and PDFs, runs deep research jobs, keeps a notebook per chat and remembers what you ask it to.
+- **Coding**: install the Reach App on the computer you work on, point it at the server, choose a project folder, and Reach works in it: reading, editing, running commands and tests, with your approval as you choose (ask every time, accept edits, auto, or plan first).
+
+## What Reach is not
+
+Reach is similar in purpose to cloud-based coding agents that have desktop coding functionality on your local machine, but it is not any of them. It does not use or contain any of their models, and it is not affiliated with, made by or endorsed by any of those companies or products. It is an independent application that runs a local open model on your own hardware.
+
+## The default model
+
+The installer downloads **Qwen3.6-35B-A3B-Fable-5-Distill-heretic** (IQ4_XS quantisation, about 19 GB, plus its 0.6 GB picture reader), exactly as published by [mradermacher/Qwen3.6-35B-A3B-Fable-5-Distill-heretic-GGUF](https://huggingface.co/mradermacher/Qwen3.6-35B-A3B-Fable-5-Distill-heretic-GGUF) on Hugging Face, under the Apache-2.0 licence.
+
+**Please note: this is an uncensored community fine-tune.** Its publisher describes it as "heretic": the base model's refusal behaviour was removed by directional ablation ("abliteration"). It will answer requests that other models refuse. You are responsible for how you use it. Reach does not add a content filter of its own.
+
+You can run any other GGUF model that llama.cpp supports with tool calling: set `model` (and `mmproj`, or leave it empty) in `server.ini` (Start menu: Reach Server > Reach settings). No other model is bundled or recommended.
+
+## Requirements
+
+- **Server PC:** 64-bit Windows 10 or 11; 32 GB of memory or more; about 30 GB free disk space (the model is 19 GB; the research tools' container images about 7 GB more). An NVIDIA graphics card with 6 GB or more and driver 551.61 or newer is strongly recommended; without one Reach runs on the processor, slowly. Reach fits itself to the card and the free memory on every start.
+- **Optional, for web search, deep research, page and PDF reading, the browser and the code sandbox:** Docker Desktop (the installer can install it; you accept Docker's own licence in Docker's installer).
+- **Reach App:** 64-bit Windows 10 or 11 with the Microsoft Edge WebView2 Runtime (built into Windows 11 and current Windows 10).
+
+## Installing
+
+### Reach Server (on the server PC)
+
+1. Download `Reach-Server-Setup-x.y.z.exe` and `manifest.json` from the [latest release](https://github.com/Dude37Vibes/Reach-Code-Research/releases/latest). Optionally check the file: `Get-FileHash .\Reach-Server-Setup-x.y.z.exe` should print the `sha256` in `manifest.json`.
+2. Run it. It checks the PC, then asks for the program and data folders, your Reach user name and password, whether other devices may connect (one Windows Firewall rule, Private networks only) and whether to use Docker.
+3. It lists every download with its size, source and licence before starting. If you already have the model files (for example on a USB drive), use **Use files from a folder**: they are checked by SHA-256 and copied instead of downloaded. Downloads resume if interrupted.
+4. At the end it loads the model once to check it fits, and offers to start Reach.
+5. Open `http://localhost:8080` on the server, or `http://<server-pc-name-or-address>:8080` on other devices at home, and sign in. Add more accounts on the Account page.
+
+### Reach App (on each computer you code on)
+
+1. Download `Reach-App-Setup-x.y.z.exe` from the same release and run it. It installs for your Windows account only (no administrator rights needed) and adds Start menu and desktop shortcuts.
+2. Enter the server's address (for example `my-server-pc:8080`) and sign in with your Reach account.
+3. In a chat, choose the project folder with the folder button, pick a permission mode, and ask. The app also reads a `REACH.md` in the project (and the project-instruction file used by some other coding agents, if present) as standing instructions.
+
+## Updates
+
+Both parts update themselves from this repository's GitHub releases, and only from there:
+
+- **Reach Server** checks every 6 hours. A newer server installer is downloaded, checked against the release's `manifest.json`, and installed the next time nobody is using Reach. If the new version doesn't start, it goes back to the previous one by itself. The Account page shows the installed version and the result of the last update. Set `[updates] mode` in `server.ini`, or use the Account page: `auto` (default), `ask` (shows an Install button), or `off`.
+- **Reach App** checks at start and every few hours and installs when no command is running. Click **Reach App** in the chat's tool bar for its version and the same three choices.
+
+**What you are trusting.** Updates and installs trust exactly two things: this GitHub repository's releases (over HTTPS, from GitHub's own servers), and the SHA-256 values in the release's `manifest.json`. Releases are not separately code-signed in 1.0. Everything the installer fetches from elsewhere (llama.cpp, the CUDA runtime, Python, the model, the container images) is pinned by SHA-256 or digest in [`server/externals.json`](server/externals.json) and [`server/research/docker-compose.yml`](server/research/docker-compose.yml), which ship inside the program files, and is fetched only from the hosts listed there. Docker Desktop's installer changes with every Docker release, so it is checked by its Windows code signature (Docker Inc) instead.
+
+## What the installer downloads
+
+| What | From | Size | Licence |
+|---|---|---|---|
+| llama.cpp b13171, CUDA 12.4 build (or the CPU build without an NVIDIA card) | github.com/ggml-org/llama.cpp releases | 378 MB (CPU: 26 MB) | MIT |
+| CUDA 12.4 runtime for llama.cpp (NVIDIA cards only) | the same llama.cpp release | 391 MB | NVIDIA CUDA runtime redistribution terms |
+| Python 3.15.0 embeddable package | python.org | 14 MB | PSF License |
+| The model and its picture reader | huggingface.co, mradermacher's repository | 18.9 GB + 0.6 GB | Apache-2.0 |
+| Docker Desktop (optional, if not installed) | docker.com | about 600 MB | Docker Subscription Service Agreement |
+| Container images, after Docker runs (optional) | Docker Hub, Microsoft Container Registry | about 6.5 GB | see Credits |
+
+Inside the containers, a few Python packages are installed from PyPI on first use (the research helpers' `mcp`, `mcp-server-fetch` and `pypdf`; the code sandbox's data and document libraries).
+
+## Where things live
+
+- **Program files:** `%LOCALAPPDATA%\Programs\Reach Server` by default: `versions\<x.y.z>\` (Reach itself; updates add a new folder and keep the previous one for going back), `llama\`, `python\`, and `reach.ps1`, which the shortcuts run.
+- **Data:** `%LOCALAPPDATA%\Reach` by default: `models\`, `reach-data\` (accounts, chats, memory, skills, keys and logs), `notebook\`, `settings\server.ini` and `backups\`. Updates never touch it.
+- **Reach App:** `%LOCALAPPDATA%\Programs\ReachCode` (program) and `%APPDATA%\ReachCode`, `%LOCALAPPDATA%\ReachCode` (settings, sessions, checkpoints). Your sign-in to the server is stored encrypted for your Windows account.
+- Passwords are stored only as salted hashes. Reach's internal keys are created on first start, readable only by your Windows account, and never shown.
+
+## Uninstalling
+
+Windows Settings > Apps lists **Reach Server** and **Reach App**. Reach Server's uninstaller stops Reach and removes its program files, shortcuts and firewall rule, then asks separately whether to delete the downloaded models and your data (both kept unless you tick them). Docker Desktop and its Reach containers are left alone; remove Docker Desktop from Apps if you no longer need it.
+
+## Building from source
+
+On any Windows 10 or 11 PC, with nothing to install: clone the repository and run
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+It uses the C# compiler that comes with Windows (.NET Framework 4.8) and writes both installers and `manifest.json` to `dist\`. See [RELEASING.md](RELEASING.md) for the release checklist.
+
+## Licence
+
+Reach's own code and its logo (original artwork for this project, in `brand/`) are released under the [MIT licence](LICENSE). Third-party software keeps its own licence; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+## Credits
+
+Reach stands on the work of many people who chose to share it. Thank you to every one of the projects below; Reach would not exist without them.
+
+See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for each project's authors, links and licence.

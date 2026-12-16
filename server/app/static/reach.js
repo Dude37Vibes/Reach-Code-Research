@@ -1,0 +1,736 @@
+// Reach page add-on: account menu, chats saved to your account, blue model name.
+// REACH-PAGE-HOOKS: ["Dexie", "LlamaUi", "LlamaUi.userOverrides", "Hello there", "/chat/", "chat/completions", "cm-content", "truncate", "font-medium", "currNode", "reasoningContent", "toolCalls", "/tools", "(`sandbox`,`allow-scripts`)", "`default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; worker-src blob:`", "e.BROWSER=`browser`", "BROWSER_RUN_JAVASCRIPT=`run_javascript`", "BROWSER_SEARCH_CHATS=`search_chats`", "}.disabledToolKeys`", "e?.disabledTools??"]
+// (The gateway checks the chat page for each of these at start and every 6 hours; a missing one shows a banner.)
+(() => {
+  'use strict';
+  const MODEL_NAMES = ['reach-research-code'];   // the model id the server uses; shown as MODEL_SHOWN
+  const MODEL_SHOWN = 'Reach Research/Code';
+  const HDR = { 'X-Reach': '1', 'Content-Type': 'application/json' };
+  const CONFIG_KEYS = { config: 'LlamaUi.config', overrides: 'LlamaUi.userOverrides' };
+  let user = null, db = null, state = null, busy = false, lastActivePush = 0;
+
+  const api = async (path, opts = {}) => {
+    const r = await fetch('/reach/api/' + path, { credentials: 'same-origin', ...opts, headers: { ...HDR, ...(opts.headers || {}) } });
+    if (r.status === 401) { location.href = '/reach/login'; throw new Error('signed out'); }
+    if (!r.ok) throw new Error(path + ' ' + r.status);
+    return r.json();
+  };
+  const chatId = () => { const m = (location.pathname + location.hash).match(/\/chat\/([^/?#]+)/); return m ? decodeURIComponent(m[1]) : null; };
+
+  // Every tool call carries the open chat's id, so each chat uses its own notebook.
+  // The chat page's framework assigns its own window.fetch after this script runs. So the wrapper stays on
+  // top: whatever is assigned later becomes the inner fetch that the wrapper calls.
+  const origFetch = window.fetch.bind(window);
+  let innerFetch = origFetch, inInner = false;
+  const reachFetch = (input, init) => {
+    let isModel = false, isMemTool = false;
+    try {
+      // the page uses relative addresses such as ./v1/chat/completions: compare plain paths
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : (input && input.url) || '';
+      const url = new URL(raw, location.href).pathname;
+      const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+      if (method === 'POST' && /(^|\/)tools(\?|$)/.test(url)) {
+        const b = init && init.body;
+        isMemTool = typeof b === 'string' && b.includes('"memory_');
+      }
+      if (method === 'POST' && /(^|\/)tools(\?|$)/.test(url) && chatId()) {
+        const headers = new Headers((init && init.headers) || (input && input.headers) || {});
+        if (!headers.has('X-Conversation-Id')) {
+          headers.set('X-Conversation-Id', chatId());
+          init = { ...(init || {}), headers };
+        }
+      }
+      isModel = method === 'POST' && /^\/?(v1\/)?(chat\/completions|completions?)(\?|$)/.test(url);
+      if (isModel && chatId()) {
+        // the gateway adds this chat's project and the account's memory to the instructions
+        const headers = new Headers((init && init.headers) || (input && input.headers) || {});
+        headers.set('X-Conversation-Id', chatId());
+        const pending = sessionStorage.getItem('reach.pendingProject');
+        if (pending) { headers.set('X-Reach-Project', pending); sessionStorage.removeItem('reach.pendingProject'); setTimeout(showProject, 1500); }
+        // a notebook file dropped into this new chat before its first message: the gateway imports it now
+        if (sessionStorage.getItem('reach.pendingImport')) { headers.set('X-Reach-Import', '1'); sessionStorage.removeItem('reach.pendingImport'); }
+        // other Reach add-ons add their own headers to model requests here
+        for (const h of (window.__reachModelHooks || [])) { try { h(headers, chatId()); } catch (e) { console.warn('[reach]', e); } }
+        init = { ...(init || {}), headers };
+      }
+    } catch (e) { console.warn('[reach]', e); }
+    let p;
+    if (inInner) return origFetch(input, init);   // the inner fetch called back into this one: go straight out
+    inInner = true;
+    try { p = innerFetch(input, init); } finally { inInner = false; }
+    if (isModel) {
+      modelCalls++; watchWaiting();
+      p.then(() => {}, () => {}).then(() => { modelCalls--; setTimeout(() => { if (window.__reachCheckMemory) window.__reachCheckMemory(); }, 1500); });
+    }
+    if (isMemTool) p.then(() => {}, () => {}).then(() => setTimeout(() => { if (window.__reachCheckMemory) window.__reachCheckMemory(); }, 800));
+    return p;
+  };
+  try {
+    Object.defineProperty(window, 'fetch', { configurable: true, enumerable: true,
+      get: () => reachFetch,
+      set: (f) => { if (typeof f === 'function' && f !== reachFetch) innerFetch = f; } });
+  } catch (e) { window.fetch = reachFetch; }
+
+  // ---------- "waiting for the model" (it answers one request at a time) ----------
+  let modelCalls = 0, waitTimer = null, waiting = false;
+  function watchWaiting() {
+    if (!waitTimer) waitTimer = setTimeout(checkWaiting, 1200);
+  }
+  async function checkWaiting() {
+    waitTimer = null;
+    try {
+      const r = await origFetch('/reach/api/busy?client=chat', { credentials: 'same-origin' });
+      const b = r.ok ? await r.json() : {};
+      waiting = !!b.waiting;
+      showWaiting(waiting ? b : null);
+    } catch (e) { waiting = false; showWaiting(null); }
+    if (modelCalls > 0 || waiting) waitTimer = setTimeout(checkWaiting, 2500); else showWaiting(null);
+  }
+  function showWaiting(b) {
+    let el = document.getElementById('reach-wait');
+    if (!b) { if (el) el.remove(); return; }
+    if (!el) { el = document.createElement('div'); el.id = 'reach-wait'; el.setAttribute('role', 'status'); document.body.appendChild(el); }
+    const who = String(b.using || 'another request').replace(/[<>&"]/g, '');
+    const more = b.ahead > 1 ? ` (${b.ahead} requests ahead)` : '';
+    const note = String(b.note || '').replace(/[<>&"]/g, '');
+    el.innerHTML = `<span class="dot"></span>Waiting for the model: <b>${who}</b> is using it${more}. Your message starts as soon as it finishes.`;
+  }
+  const stateKey = () => 'reach.sync.' + user;
+  const saveState = () => localStorage.setItem(stateKey(), JSON.stringify(state));
+  const hash = (s) => { let h = 0; for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; return s.length + ':' + h; };
+
+  // ---------- menu ----------
+  function menu() {
+    if (document.getElementById('reach-menu')) return;
+    const box = document.createElement('div');
+    box.id = 'reach-menu';
+    box.innerHTML = `<button id="reach-menu-btn" title="Reach menu">${user ? user.replace(/[<>&"]/g, '') : 'Reach'} ▾</button>
+      <div id="reach-menu-list" hidden>
+        <a href="#" id="reach-proj-link">Project: none</a>
+        <a id="reach-nb-link" target="_blank">This chat's notebook</a>
+        <a href="/reach/projects" target="_blank">Projects</a>
+        <a href="/reach/pages" target="_blank">Live pages</a>
+        <a href="/reach/notebooks" target="_blank">All notebooks</a>
+        <a href="/reach/jobs" target="_blank">Research jobs</a>
+        <a href="/reach/account" target="_blank">Account</a>
+        <a href="#" id="reach-signout">Sign out</a>
+        <div id="reach-sync-status"></div>
+      </div>`;
+    document.body.appendChild(box);
+    const list = box.querySelector('#reach-menu-list');
+    box.querySelector('#reach-menu-btn').onclick = () => {
+      const id = chatId();
+      const nb = box.querySelector('#reach-nb-link');
+      if (id) { nb.href = '/reach/notebook/' + encodeURIComponent(id); nb.style.display = ''; } else nb.style.display = 'none';
+      list.hidden = !list.hidden;
+      if (!list.hidden) showProject();
+    };
+    box.querySelector('#reach-proj-link').onclick = (e) => { e.preventDefault(); list.hidden = true; pickProject(); };
+    document.addEventListener('click', (e) => { if (!box.contains(e.target)) list.hidden = true; });
+    box.querySelector('#reach-signout').onclick = async (e) => { e.preventDefault(); await signOut(); };
+  }
+  const status = (t) => { const s = document.getElementById('reach-sync-status'); if (s) s.textContent = t; };
+
+  function notice(text) {
+    if (document.getElementById('reach-notice')) return;
+    const n = document.createElement('div');
+    n.id = 'reach-notice';
+    n.innerHTML = `${text} <button>Refresh</button>`;
+    n.querySelector('button').onclick = () => location.reload();
+    document.body.appendChild(n);
+  }
+
+  // ---------- managed settings (set by Reach updates; nothing on this device can override them) ----------
+  const MANAGED = window.REACH_MANAGED || {};
+  // Reach App 2 (the app window) adds its own tool server for this PC. That entry belongs to this device only: it is
+  // never saved to the account, it is put back after the account's settings are loaded, and a browser without the
+  // app drops any copy left behind.
+  const RC_ID = 'reach-code-pc';
+  const appServers = (c) => {
+    let list = [];
+    try { list = JSON.parse(c.mcpServers || '[]'); } catch (e) {}
+    if (!Array.isArray(list)) list = [];
+    list = list.filter((s) => s && s.id !== RC_ID);
+    const RC = window.__REACH_CODE;
+    return { list, RC: RC && RC.origin === location.origin ? RC : null };
+  };
+  const stripApp = (c) => { if (c.mcpServers === undefined) return c; c.mcpServers = JSON.stringify(appServers(c).list); return c; };
+  const addApp = (c) => {
+    const { list, RC } = appServers(c);
+    if (RC) list.push({ id: RC_ID, name: RC_ID, displayName: 'Reach App (this PC)', url: 'http://127.0.0.1:' + RC.port + '/mcp',
+                        enabled: true, useProxy: false, headers: JSON.stringify({ 'X-Reach-Code-Secret': RC.secret }) });   // the page reads headers as JSON text
+    if (RC || c.mcpServers !== undefined) c.mcpServers = JSON.stringify(list);
+    return c;
+  };
+  const withManaged = (text) => {
+    try { const c = addApp(JSON.parse(text || '{}')); for (const k in MANAGED) c[k] = MANAGED[k]; return JSON.stringify(c); } catch (e) { return text; }
+  };
+  const withoutManaged = (text) => {
+    try { const c = stripApp(JSON.parse(text || '{}')); for (const k in MANAGED) delete c[k]; return JSON.stringify(c); } catch (e) { return text; }
+  };
+  // outside the app, a left-over entry (a browser profile copied from the app) is removed at once
+  if (!window.__REACH_CODE) {
+    try {
+      const raw = localStorage.getItem('LlamaUi.config');
+      if (raw && raw.indexOf(RC_ID) >= 0) localStorage.setItem('LlamaUi.config', JSON.stringify(stripApp(JSON.parse(raw))));
+    } catch (e) {}
+  }
+  function lockSettings() {
+    for (const key of Object.keys(MANAGED)) {
+      const el = document.getElementById(key);
+      if (!el || el.dataset.reachLocked) continue;
+      el.dataset.reachLocked = '1';
+      el.classList.add('reach-managed');
+      if ('readOnly' in el && el.tagName !== 'BUTTON') el.readOnly = true;
+      if (el.tagName === 'BUTTON' || el.tagName === 'INPUT') el.disabled = true;
+      el.addEventListener('keydown', (e) => { if (e.key !== 'Tab') e.preventDefault(); }, true);
+      el.addEventListener('click', (e) => { if (el.tagName === 'BUTTON') { e.preventDefault(); e.stopPropagation(); } }, true);
+      const note = document.createElement('span');
+      note.className = 'reach-managed-note';
+      note.textContent = 'Set by Reach updates';
+      el.insertAdjacentElement('afterend', note);
+    }
+  }
+
+  // ---------- branding: blue model name, wordmark on the empty chat, tab title ----------
+  function paintModel() {
+    for (const el of document.querySelectorAll('span.truncate, span.font-medium')) {
+      const txt = el.textContent.trim();
+      if (el.children.length !== 0 || !MODEL_NAMES.includes(txt)) continue;
+      const shown = MODEL_SHOWN;
+      if (el.dataset.reachModel === shown) continue;
+      // shown through CSS so the page's own text node is never replaced (it may still update it)
+      el.style.setProperty('--reach-model-size', getComputedStyle(el).fontSize);
+      el.dataset.reachModel = shown;
+      el.title = shown;
+      el.classList.add('reach-model-name');
+    }
+    for (const h of document.querySelectorAll('h1, h2')) {
+      if (h.textContent.trim() === 'Hello there' && !h.classList.contains('reach-hero-text')) {
+        h.classList.add('reach-hero-text');
+        if (!document.getElementById('reach-hero')) {
+          const hero = document.createElement('div');
+          hero.id = 'reach-hero'; hero.setAttribute('role', 'img'); hero.setAttribute('aria-label', 'Reach');
+          h.insertAdjacentElement('beforebegin', hero);
+        }
+      }
+    }
+    if (document.title.includes('Llama Chat')) document.title = document.title.replace('Llama Chat', MODEL_SHOWN);
+    lockSettings();
+  }
+
+  // ---------- database ----------
+  async function openDb() {
+    for (let i = 0; i < 200; i++) {
+      const Dexie = globalThis[Symbol.for('Dexie')];
+      if (Dexie) {
+        const names = await Dexie.getDatabaseNames();
+        if (names.includes('LlamaUi')) { const d = new Dexie('LlamaUi'); await d.open(); return d; }
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error('chat database not found');
+  }
+  const T = (n) => db.table(n);
+
+  async function convSig(c, active) {
+    let s = String(c.lastModified || 0) + '|' + (c.name || '') + '|' + (c.currNode || '');
+    if (active) {
+      const msgs = await T('messages').where('convId').equals(c.id).toArray();
+      let len = 0; for (const m of msgs) len += (m.content || '').length + (m.reasoningContent || '').length + (m.toolCalls ? JSON.stringify(m.toolCalls).length : 0);
+      s += '|' + msgs.length + '|' + len;
+    }
+    return s;
+  }
+
+  async function wipeLocal() {
+    await db.transaction('rw', T('conversations'), T('messages'), T('groups'), async () => {
+      await T('conversations').clear(); await T('messages').clear(); await T('groups').clear();
+    });
+  }
+
+  // ---------- pull: account -> this device ----------
+  async function pull(initial) {
+    const man = await api('sync/manifest');
+    let changed = false;
+    for (const id of man.deleted) {
+      if (await T('conversations').get(id)) {
+        await db.transaction('rw', T('conversations'), T('messages'), async () => {
+          await T('messages').where('convId').equals(id).delete(); await T('conversations').delete(id);
+        });
+        changed = true;
+      }
+      delete state.convs[id];
+    }
+    for (const [id, lm] of Object.entries(man.convs)) {
+      const known = state.convs[id];
+      if (known && known.lm >= lm) continue;
+      const local = await T('conversations').get(id);
+      if (local && known && (local.lastModified || 0) > lm && (await convSig(local, false)) !== known.sigBase) continue; // local is newer: push wins
+      const data = await api('sync/conv?id=' + encodeURIComponent(id));
+      if (!data || !data.conversation) continue;
+      await db.transaction('rw', T('conversations'), T('messages'), async () => {
+        await T('messages').where('convId').equals(id).delete();
+        await T('conversations').put(data.conversation);
+        if (data.messages && data.messages.length) await T('messages').bulkPut(data.messages);
+      });
+      state.convs[id] = { lm, sigBase: await convSig(data.conversation, false), sig: await convSig(data.conversation, id === chatId()) };
+      changed = true;
+    }
+    for (const kind of ['groups', 'config', 'overrides']) {
+      const rev = (man.revs || {})[kind] || 0;
+      if (!rev || (state.revs[kind] || 0) >= rev) continue;
+      const blob = await api('sync/blob/' + kind);
+      if (blob.data != null) {
+        if (kind === 'groups') {
+          await db.transaction('rw', T('groups'), async () => { await T('groups').clear(); if (blob.data.length) await T('groups').bulkPut(blob.data); });
+          state.hashes.groups = hash(JSON.stringify(blob.data));
+        } else if (kind === 'config') {
+          localStorage.setItem(CONFIG_KEYS[kind], withManaged(blob.data));
+          state.hashes[kind] = hash(withoutManaged(blob.data));
+        } else {
+          let ov = blob.data;
+          try { const a = JSON.parse(ov); if (Array.isArray(a)) ov = JSON.stringify(a.filter((k) => !(k in MANAGED))); } catch (e) { /* keep */ }
+          localStorage.setItem(CONFIG_KEYS[kind], ov);
+          state.hashes[kind] = hash(ov);
+        }
+        changed = true;
+      }
+      state.revs[kind] = rev;
+    }
+    saveState();
+    if (changed) {
+      if (initial && !sessionStorage.getItem('reach.reloaded')) { sessionStorage.setItem('reach.reloaded', '1'); location.reload(); return; }
+      if (!initial) notice('Chats were updated on another device.');
+    }
+  }
+
+  // ---------- push: this device -> account ----------
+  async function push(force) {
+    const active = chatId();
+    const convs = await T('conversations').toArray();
+    const ids = new Set(convs.map((c) => c.id));
+    for (const c of convs) {
+      const isActive = c.id === active;
+      const sig = await convSig(c, isActive);
+      const known = state.convs[c.id];
+      if (known && known.sig === sig) continue;
+      if (isActive && !force && known && Date.now() - lastActivePush < 15000) continue;
+      const messages = await T('messages').where('convId').equals(c.id).toArray();
+      const stamp = Math.max(c.lastModified || 0, (known && known.lm) || 0) + (known && (c.lastModified || 0) <= known.lm ? 1 : 0);
+      await api('sync/conv', { method: 'PUT', body: JSON.stringify({ conversation: c, messages, stamp }) });
+      state.convs[c.id] = { lm: stamp, sigBase: await convSig(c, false), sig };
+      if (isActive) lastActivePush = Date.now();
+      saveState();
+    }
+    for (const id of Object.keys(state.convs)) {
+      if (!ids.has(id)) { await api('sync/conv?id=' + encodeURIComponent(id), { method: 'DELETE' }); delete state.convs[id]; saveState(); }
+    }
+    const groups = await T('groups').toArray();
+    const gh = hash(JSON.stringify(groups));
+    if (gh !== state.hashes.groups) {
+      const r = await api('sync/blob/groups', { method: 'PUT', body: JSON.stringify({ data: groups }) });
+      state.hashes.groups = gh; state.revs.groups = r.rev; saveState();
+    }
+    for (const kind of ['config', 'overrides']) {
+      let v = localStorage.getItem(CONFIG_KEYS[kind]);
+      if (v == null) continue;
+      if (kind === 'config') v = withoutManaged(v);
+      const h = hash(v);
+      if (h !== state.hashes[kind]) {
+        const r = await api('sync/blob/' + kind, { method: 'PUT', body: JSON.stringify({ data: v }) });
+        state.hashes[kind] = h; state.revs[kind] = r.rev; saveState();
+      }
+    }
+    status('Saved to your account ' + new Date().toLocaleTimeString());
+  }
+
+  async function guarded(fn, ...a) {
+    if (busy) return; busy = true;
+    try { await fn(...a); } catch (e) { if (e.message !== 'signed out') { console.warn('[reach sync]', e); status('Sync problem: ' + e.message); } }
+    finally { busy = false; }
+  }
+
+  async function signOut() {
+    try { if (db) { busy = false; await push(true); await wipeLocal(); } } catch (e) { console.warn(e); }
+    for (const k of Object.values(CONFIG_KEYS)) localStorage.removeItem(k);
+    localStorage.removeItem('reach.user');
+    location.href = '/reach/logout';
+  }
+
+  async function start() {
+    const me = await api('me');
+    user = me.user;
+    if (document.body) menu(); else document.addEventListener('DOMContentLoaded', menu);
+    new MutationObserver(paintModel).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    db = await openDb();
+    const prev = localStorage.getItem('reach.user');
+    state = JSON.parse(localStorage.getItem(stateKey()) || 'null') || { convs: {}, revs: {}, hashes: {} };
+    if (prev && prev !== user) {
+      // another account used this browser: its chats stay in that account, not here
+      await wipeLocal();
+      for (const k of Object.values(CONFIG_KEYS)) localStorage.removeItem(k);
+      state = { convs: {}, revs: {}, hashes: {} };
+    }
+    // first sign-in on this browser keeps its existing chats and saves them to the account
+    localStorage.setItem('reach.user', user);
+    saveState();
+    await guarded(pull, true);
+    await guarded(push, false);
+    setInterval(() => guarded(push, false), 5000);
+    setInterval(() => guarded(pull, false), 20000);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') guarded(push, true); else guarded(pull, false); });
+  }
+
+  // ---------- projects ----------
+  const esc = (s) => String(s == null ? '' : s).replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' })[c]);
+  async function showProject() {
+    const a = document.getElementById('reach-proj-link');
+    if (!a) return;
+    try {
+      const pending = sessionStorage.getItem('reach.pendingProject');
+      const r = await api('projects' + (chatId() ? '?chat=' + encodeURIComponent(chatId()) : ''));
+      const cur = pending && !chatId() ? r.projects.find((p) => p.id === pending) : r.current;
+      a.textContent = 'Project: ' + (cur ? cur.name : 'none') + (pending && !chatId() ? ' (for the new chat)' : '');
+    } catch (e) { a.textContent = 'Project: ?'; }
+  }
+  async function pickProject() {
+    const r = await api('projects' + (chatId() ? '?chat=' + encodeURIComponent(chatId()) : ''));
+    const old = document.getElementById('reach-proj-dlg'); if (old) old.remove();
+    const d = document.createElement('div');
+    d.id = 'reach-proj-dlg';
+    const cur = chatId() ? (r.current && r.current.id) : sessionStorage.getItem('reach.pendingProject');
+    d.innerHTML = `<div class="box"><h3>${chatId() ? 'Project for this chat' : 'Project for the new chat'}</h3>
+      <p>A project's instructions and knowledge files are used in every chat in it.</p>
+      <label><input type="radio" name="p" value="" ${!cur ? 'checked' : ''}> No project</label>
+      ${r.projects.map((p) => `<label><input type="radio" name="p" value="${esc(p.id)}" ${cur === p.id ? 'checked' : ''}> ${esc(p.name)}</label>`).join('')}
+      <div class="row"><a href="/reach/projects" target="_blank">Manage projects…</a><span></span>
+      <button class="cancel">Cancel</button><button class="ok">Save</button></div></div>`;
+    document.body.appendChild(d);
+    d.querySelector('.cancel').onclick = () => d.remove();
+    d.onclick = (e) => { if (e.target === d) d.remove(); };
+    d.querySelector('.ok').onclick = async () => {
+      const v = (d.querySelector('input[name=p]:checked') || {}).value || '';
+      if (chatId()) await api('projects/assign', { method: 'POST', body: JSON.stringify({ chat: chatId(), project: v }) });
+      else if (v) sessionStorage.setItem('reach.pendingProject', v); else sessionStorage.removeItem('reach.pendingProject');
+      d.remove();
+      fileNote(v ? 'Project set. Its instructions and files apply from the next message.' : 'This chat is no longer in a project.');
+    };
+  }
+
+  // ---------- live pages: a card with a working preview in the answer, and a side panel ----------
+  const PAGE_RE = /^\/reach\/pages\/([a-z0-9]{6,24})$/;
+  function pageIdOf(a) {
+    try { const u = new URL(a.getAttribute('href') || '', location.href); return u.origin === location.origin && (u.pathname.match(PAGE_RE) || [])[1]; } catch (e) { return null; }
+  }
+  function paintPages() {
+    for (const a of document.querySelectorAll('a[href*="/reach/pages/"]:not([data-reach-page]):not([data-reach-skip])')) {
+      const id = pageIdOf(a);
+      if (!id || a.closest('#reach-panel, #reach-menu, .reach-page-preview')) { a.dataset.reachSkip = '1'; continue; }
+      a.dataset.reachPage = id;
+      a.classList.add('reach-page-card');
+      a.removeAttribute('target');
+      const prev = document.createElement('span');
+      prev.className = 'reach-page-preview';
+      prev.innerHTML = `<iframe loading="lazy" title="Live page preview" src="/reach/pages/${id}?embed=1&bar=0"></iframe>
+        <span class="reach-page-actions"><button data-act="panel">Open beside the chat</button><a data-reach-skip="1" href="/reach/pages/${id}" target="_blank">Open in a new tab</a></span>`;
+      prev.querySelector('[data-act=panel]').onclick = (e) => { e.preventDefault(); openPanel(id); };
+      a.insertAdjacentElement('afterend', prev);
+    }
+  }
+  document.addEventListener('click', (e) => {
+    const a = e.target.closest && e.target.closest('a[data-reach-page]');
+    if (!a || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    e.preventDefault(); e.stopPropagation();
+    openPanel(a.dataset.reachPage);
+  }, true);
+  function openPanel(id) {
+    let p = document.getElementById('reach-panel');
+    if (!p) {
+      p = document.createElement('div');
+      p.id = 'reach-panel';
+      p.innerHTML = `<div class="bar"><span class="t">Live page</span><a class="nt" target="_blank" title="Open in a new tab">↗</a><button class="x" title="Close">×</button></div><iframe title="Live page"></iframe>`;
+      p.querySelector('.x').onclick = () => { p.remove(); document.documentElement.classList.remove('reach-panel-open'); };
+      document.body.appendChild(p);
+    }
+    p.querySelector('.nt').href = '/reach/pages/' + id;
+    p.querySelector('iframe').src = '/reach/pages/' + id + '?embed=1';
+    document.documentElement.classList.add('reach-panel-open');
+    api('pages/' + id).then((m) => { p.querySelector('.t').textContent = m.title; }).catch(() => {});
+  }
+  // ---------- sources: links written as [1](url) become small numbered markers showing the site ----------
+  const CITE_RE = /^\s*\[?\s*(\d{1,3})\s*\]?\s*$/;
+  function paintCites() {
+    for (const a of document.querySelectorAll('a[href^="http"]:not([data-reach-cite])')) {
+      a.dataset.reachCite = '0';
+      const m = (a.textContent || '').match(CITE_RE);
+      if (!m || a.children.length || a.closest('#reach-panel, #reach-menu, nav, .reach-page-preview')) continue;
+      let host = '';
+      try { host = new URL(a.href).hostname.replace(/^www\./, ''); } catch (e) { continue; }
+      a.dataset.reachCite = '1';
+      a.classList.add('reach-cite');
+      a.textContent = m[1];
+      a.title = host + '\n' + a.href;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+    }
+  }
+
+  // ---------- notices (a scheduled task finished, ...) ----------
+  async function checkNotices() {
+    let r;
+    try { r = await api('notices'); } catch (e) { return; }
+    let box = document.getElementById('reach-notices');
+    for (const n of (r && r.notices) || []) {
+      if (box && box.querySelector(`[data-id="${n.id}"]`)) continue;
+      if (!box) { box = document.createElement('div'); box.id = 'reach-notices'; document.body.appendChild(box); }
+      const el = document.createElement('div');
+      el.className = 'reach-notice';
+      el.dataset.id = n.id;
+      el.innerHTML = `<span class="t"></span>${n.link ? '<a class="go">Open</a>' : ''}<button class="x" title="Dismiss">×</button>`;
+      el.querySelector('.t').textContent = '⏰ ' + n.text;
+      const seen = () => { el.remove(); api('notices', { method: 'POST', body: JSON.stringify({ id: n.id }) }).catch(() => {}); };
+      el.querySelector('.x').onclick = seen;
+      const go = el.querySelector('.go');
+      if (go) {
+        go.href = n.link;
+        go.onclick = async (ev) => {
+          ev.preventDefault();
+          seen();
+          // fetch the new chat into this browser first, so the page can open it after the reload
+          try { await pull(false); } catch (e) { console.warn('[reach]', e); }
+          location.hash = n.link.replace(/^\/#/, '#');
+          location.reload();
+        };
+      }
+      box.appendChild(el);
+    }
+  }
+  setTimeout(checkNotices, 4000);
+  setInterval(checkNotices, 60000);
+
+  // ---------- memories waiting for the user's OK (saved after web content: update list 4, B5) ----------
+  async function checkMemory() {
+    let r;
+    try { r = await api('memory/pending'); } catch (e) { return; }
+    let box = document.getElementById('reach-notices');
+    for (const w of (r && r.pending) || []) {
+      const key = 'mem-' + w.id + '-' + w.text.length;
+      if (box && box.querySelector(`[data-id="${key}"]`)) continue;
+      if (!box) { box = document.createElement('div'); box.id = 'reach-notices'; document.body.appendChild(box); }
+      const el = document.createElement('div');
+      el.className = 'reach-notice reach-mem';
+      el.dataset.id = key;
+      el.innerHTML = '<span class="t"></span><button class="keep">Keep</button><button class="drop">Discard</button>';
+      el.querySelector('.t').textContent = (w.kind === 'change' ? 'Reach wants to change a memory to: ' : 'Reach wants to remember: ') + '“' + w.text + '”';
+      const answer = (keep) => {
+        el.remove();
+        api('memory/resolve', { method: 'POST', body: JSON.stringify({ id: w.id, keep }) }).catch(() => {});
+      };
+      el.querySelector('.keep').onclick = () => answer(true);
+      el.querySelector('.drop').onclick = () => answer(false);
+      box.appendChild(el);
+    }
+  }
+  window.__reachCheckMemory = async function () {
+    checkMemory();
+    // marks the gateway put on this chat's answers (update list 4, F4 and F5); shown once each, the answer itself is unchanged
+    const id = chatId();
+    if (!id) return;
+    let r;
+    try { r = await api('marks?chat=' + encodeURIComponent(id)); } catch (e) { return; }
+    let box = document.getElementById('reach-notices');
+    for (const m of (r && r.marks) || []) {
+      const key = 'mark-' + id + '-' + m.time + '-' + m.kind;
+      if (sessionStorage.getItem(key) || (box && box.querySelector(`[data-id="${key}"]`))) continue;
+      if (!box) { box = document.createElement('div'); box.id = 'reach-notices'; document.body.appendChild(box); }
+      const el = document.createElement('div');
+      el.className = 'reach-notice reach-mark';
+      el.dataset.id = key;
+      el.innerHTML = '<span class="t"></span><button class="drop">OK</button>';
+      el.querySelector('.t').textContent = '⚠ Reach check: ' + m.text;
+      el.querySelector('.drop').onclick = () => { sessionStorage.setItem(key, '1'); el.remove(); };
+      box.appendChild(el);
+    }
+  };
+  setTimeout(checkMemory, 5000);
+  setInterval(checkMemory, 60000);
+
+  new MutationObserver((recs) => {
+    // ignore changes made by the previews themselves
+    if (recs.every((r) => r.target.closest && r.target.closest('.reach-page-preview, #reach-panel'))) return;
+    clearTimeout(paintPages._t); paintPages._t = setTimeout(() => { paintPages(); paintCites(); }, 300);
+  }).observe(document.documentElement, { childList: true, subtree: true });
+
+  // ---------- attached Word / Excel / PowerPoint files ----------
+  // The chat page can't read Office files. They are caught before the page sees them, converted to Markdown by
+  // the gateway (which also keeps the original for code_run), and handed back to the page as .md files.
+  const OFFICE = /\.(docx|docm|xlsx|xlsm|pptx|pptm|doc|xls|ppt)$/i;
+  const NOTEBOOK = /\.reachnb$/i;
+  const hasOffice = (files) => !!files && [...files].some((f) => OFFICE.test(f.name || '') || NOTEBOOK.test(f.name || ''));
+  let replaying = false;
+
+  function fileNote(text, isError) {
+    let n = document.getElementById('reach-filenote');
+    if (!n) { n = document.createElement('div'); n.id = 'reach-filenote'; document.body.appendChild(n); }
+    n.textContent = text;
+    n.className = isError ? 'error' : '';
+    clearTimeout(n._t);
+    n._t = setTimeout(() => n.remove(), isError ? 9000 : 2500);
+  }
+
+  // put text in the chat's message box the way typing would
+  function setMessage(text) {
+    // the message box is a code editor (CodeMirror, .cm-content) in llama.cpp b13171; a textarea in older builds
+    const ta = document.querySelector('.cm-content, textarea');
+    if (!ta || !text) return;
+    if (ta instanceof HTMLTextAreaElement) {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(ta, text);
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.focus();
+      return;
+    }
+    ta.focus();
+    document.execCommand('selectAll');
+    document.execCommand('insertText', false, text);
+  }
+
+  // A notebook file (.reachnb) becomes this chat's own notebook. It is not attached as a file.
+  async function importNotebook(f) {
+    fileNote(`Importing the notebook ${f.name}…`);
+    try {
+      const r = await origFetch('/reach/api/notebook/import?chat=' + encodeURIComponent(chatId() || ''),
+        { method: 'POST', credentials: 'same-origin', headers: { 'X-Reach': '1', 'Content-Type': 'application/octet-stream' }, body: f });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) { fileNote(`${f.name}: ${j.error || 'could not be imported (' + r.status + ')'}`, true); return; }
+      if (j.pending) sessionStorage.setItem('reach.pendingImport', '1');
+      setMessage(j.start || `I imported the notebook "${j.name}" into this chat. Read it with notebook_read and continue the work from where it left off.`);
+      fileNote(j.pending ? `Notebook "${j.name}" will belong to this chat once you send the message.` : `Notebook "${j.name}" imported into this chat.`);
+    } catch (e) { fileNote(`${f.name} could not be imported: ${e.message}`, true); }
+  }
+
+  async function convertFiles(files) {
+    const out = new DataTransfer();
+    for (const f of files) {
+      if (NOTEBOOK.test(f.name || '')) { await importNotebook(f); continue; }
+      if (!OFFICE.test(f.name || '')) { out.items.add(f); continue; }
+      fileNote(`Reading ${f.name}…`);
+      try {
+        const r = await origFetch('/reach/api/convert?name=' + encodeURIComponent(f.name) + '&chat=' + encodeURIComponent(chatId() || ''),
+          { method: 'POST', credentials: 'same-origin', headers: { 'X-Reach': '1', 'Content-Type': 'application/octet-stream' }, body: f });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) { fileNote(`${f.name}: ${j.error || 'could not be read (' + r.status + ')'}`, true); continue; }
+        out.items.add(new File([j.markdown], j.name + '.md', { type: 'text/markdown', lastModified: Date.now() }));
+        fileNote(`${f.name} attached as text.`);
+      } catch (e) { fileNote(`${f.name} could not be read: ${e.message}`, true); }
+    }
+    return out;
+  }
+
+  function replay(fn) { replaying = true; try { fn(); } finally { replaying = false; } }
+
+  // file picker
+  const onPick = async (e) => {
+    const input = e.target;
+    if (replaying || !(input instanceof HTMLInputElement) || input.type !== 'file' || !hasOffice(input.files)) return;
+    e.stopImmediatePropagation();
+    if (e.type !== 'change') return;            // 'input' is replayed together with 'change' below
+    const dt = await convertFiles([...input.files]);
+    if (!dt.files.length) { input.value = ''; return; }
+    input.files = dt.files;
+    replay(() => { input.dispatchEvent(new Event('input', { bubbles: true })); input.dispatchEvent(new Event('change', { bubbles: true })); });
+  };
+  window.addEventListener('input', onPick, true);
+  window.addEventListener('change', onPick, true);
+
+  // drag and drop
+  window.addEventListener('drop', async (e) => {
+    if (replaying || !e.dataTransfer || !hasOffice(e.dataTransfer.files)) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    const target = e.target, x = e.clientX, y = e.clientY;
+    const dt = await convertFiles([...e.dataTransfer.files]);
+    if (!dt.files.length) return;
+    replay(() => target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, composed: true, dataTransfer: dt, clientX: x, clientY: y })));
+  }, true);
+
+  // paste (a copied file)
+  window.addEventListener('paste', async (e) => {
+    if (replaying || !e.clipboardData || !hasOffice(e.clipboardData.files)) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    const target = e.target;
+    const dt = await convertFiles([...e.clipboardData.files]);
+    if (!dt.files.length) return;
+    replay(() => target.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, composed: true, clipboardData: dt })));
+  }, true);
+
+  // ---------- the chat page's run_javascript and search_chats are switched off in Reach (merge, built-in tools fix) ----------
+  // The gateway's head script puts both keys in LlamaUi.disabledToolKeys before the page starts. Saved chats keep their
+  // own copy of that list, which the page uses instead, so each saved chat is updated too; and a page migration could
+  // turn a tool back on, so the state is checked again after the page has started (see checkSelfTest).
+  const PAGE_OFF = Array.isArray(window.REACH_PAGE_OFF) ? window.REACH_PAGE_OFF : ['browser:run_javascript', 'browser:search_chats'];
+  const readList = (k) => { try { const v = JSON.parse(localStorage.getItem(k) || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; } };
+  function pageOffOk() {
+    const d = readList('LlamaUi.disabledToolKeys'), a = readList('LlamaUi.alwaysAllowedTools');
+    return PAGE_OFF.every((k) => d.includes(k)) && !PAGE_OFF.some((k) => a.includes(k));
+  }
+  function pageOffSettings() {
+    localStorage.setItem('LlamaUi.disabledToolKeys', JSON.stringify([...new Set([...readList('LlamaUi.disabledToolKeys'), ...PAGE_OFF])]));
+    localStorage.setItem('LlamaUi.alwaysAllowedTools', JSON.stringify(readList('LlamaUi.alwaysAllowedTools').filter((k) => !PAGE_OFF.includes(k))));
+  }
+  async function pageOffChats() {          // returns how many saved chats were changed
+    if (indexedDB.databases && !(await indexedDB.databases()).some((d) => d.name === 'LlamaUi')) return 0;
+    const idb = await new Promise((res, rej) => { const q = indexedDB.open('LlamaUi'); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+    try {
+      if (!idb.objectStoreNames.contains('conversations')) return 0;
+      return await new Promise((res, rej) => {
+        let n = 0;
+        const tx = idb.transaction('conversations', 'readwrite');
+        const cur = tx.objectStore('conversations').openCursor();
+        cur.onsuccess = () => {
+          const c = cur.result;
+          if (!c) return;
+          const v = c.value;
+          if (Array.isArray(v.disabledTools) && PAGE_OFF.some((k) => !v.disabledTools.includes(k))) {
+            v.disabledTools = [...new Set([...v.disabledTools, ...PAGE_OFF])];
+            c.update(v); n++;
+          }
+          c.continue();
+        };
+        tx.oncomplete = () => res(n); tx.onerror = () => rej(tx.error);
+      });
+    } finally { idb.close(); }
+  }
+  // The page reads these lists when it starts, so after a change it is reloaded once (at most once a minute).
+  function reloadOnce() {
+    const last = Number(sessionStorage.getItem('reach.pageoff.reload') || 0);
+    if (Date.now() - last < 60000) return false;
+    sessionStorage.setItem('reach.pageoff.reload', String(Date.now()));
+    location.reload();
+    return true;
+  }
+  const pageOffStart = pageOffChats().then((n) => { if (n) { console.info('[reach] switched off 2 page tools in', n, 'saved chats'); reloadOnce(); } })
+    .catch((e) => console.warn('[reach] page tools', e));
+
+  // ---------- page self-test (list 4 B13, merge U4): the gateway checks the chat page for the hooks listed at the top ----------
+  function selfTestBanner(text) {
+    let b = document.getElementById('reach-selftest');
+    if (!b) { b = document.createElement('div'); b.id = 'reach-selftest'; b.setAttribute('role', 'alert'); document.body.appendChild(b); }
+    b.textContent = b.textContent ? b.textContent + ' ' + text : text;
+  }
+  async function checkSelfTest() {
+    await pageOffStart;
+    if (!pageOffOk() || (await pageOffChats().catch(() => 1))) {   // something turned them back on after the page started
+      pageOffSettings();
+      await pageOffChats().catch(() => 0);
+      if (reloadOnce()) return;
+      if (!pageOffOk()) selfTestBanner("Reach couldn't switch off the chat page's run_javascript and search_chats tools in this browser. Reload the page; if this message stays, tell the admin.");
+    }
+    let r;
+    try { r = await api('selftest'); } catch (e) { return; }
+    if (!r || r.ok !== false) return;
+    selfTestBanner('The chat page changed; Reach add-ons may not work. Missing: ' + (r.missing || []).join(', '));
+  }
+  setTimeout(checkSelfTest, 3000);
+
+  start().catch((e) => console.warn('[reach]', e));
+})();

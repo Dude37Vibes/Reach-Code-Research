@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" role="img" aria-label="Reach">
+  <title>Reach</title>
+  <rect width="400" height="400" rx="72" fill="#0e1726"/>
+  <!-- mark: a summit sending a signal outward -->
+  <g>
+    <circle cx="70" cy="80" r="3" fill="#8fa9c4"/>
+    <circle cx="335" cy="120" r="2.5" fill="#8fa9c4"/>
+    <circle cx="110" cy="150" r="2" fill="#8fa9c4"/>
+    <circle cx="315" cy="60" r="2" fill="#8fa9c4"/>
+
+    <polygon points="20,330 140,190 215,270 290,205 380,330" fill="#22405e"/>
+    <polygon points="60,330 200,120 340,330" fill="#3b6b96"/>
+    <polygon points="200,120 233,170 215,162 200,182 185,162 167,170" fill="#e8f1f8"/>
+
+    <g fill="none" stroke="#6fd0c0" stroke-width="9" stroke-linecap="round">
+      <path d="M163 91 A46 46 0 0 1 237 91"/>
+      <path d="M140 74 A76 76 0 0 1 260 74" opacity="0.75"/>
+      <path d="M117 57 A106 106 0 0 1 283 57" opacity="0.45"/>
+    </g>
+  </g>
+
+</svg>

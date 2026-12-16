@@ -1,0 +1,83 @@
+{
+  "_note": "Everything the installer downloads from outside this repository, pinned by SHA-256. A release changes these only by shipping a new copy of this file. Only the hosts in allowed_hosts are ever contacted for them.",
+  "allowed_hosts": ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com", "huggingface.co", "cdn-lfs.huggingface.co", "cdn-lfs-us-1.huggingface.co", "cas-bridge.xethub.hf.co", "www.python.org", "desktop.docker.com"],
+  "files": [
+    {
+      "id": "llama-cuda",
+      "name": "llama.cpp b13171 (CUDA 12.4 build)",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-win-cuda-12.4-x64.zip",
+      "size": 377856069,
+      "sha256": "eeb76673d161f9711eccc069628d922ed2e21447f9204908a8b51c48bf07207b",
+      "licence": "MIT",
+      "unpack_to": "%HOME%\\llama",
+      "when": "nvidia"
+    },
+    {
+      "id": "cudart",
+      "name": "CUDA 12.4 runtime for llama.cpp",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13171/cudart-llama-bin-win-cuda-12.4-x64.zip",
+      "size": 391443627,
+      "sha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
+      "licence": "NVIDIA CUDA runtime redistribution terms (as shipped by llama.cpp)",
+      "unpack_to": "%HOME%\\llama",
+      "when": "nvidia"
+    },
+    {
+      "id": "llama-cpu",
+      "name": "llama.cpp b13171 (CPU build, for PCs without a supported NVIDIA card)",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-win-cpu-x64.zip",
+      "size": 25741203,
+      "sha256": "5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef",
+      "licence": "MIT",
+      "unpack_to": "%HOME%\\llama",
+      "when": "no-nvidia"
+    },
+    {
+      "id": "python",
+      "name": "Python 3.15.0 embeddable package (runs Reach's gateway)",
+      "url": "https://www.python.org/ftp/python/3.15.0/python-3.15.0-embed-amd64.zip",
+      "size": 13728261,
+      "sha256": "a6999bcbcbe56f937159ef79c2630260eca99f65f7860bc5cd20430324079a44",
+      "licence": "PSF License",
+      "unpack_to": "%HOME%\\python",
+      "when": "always"
+    },
+    {
+      "id": "model",
+      "name": "Qwen3.6-35B-A3B-Fable-5-Distill-heretic.IQ4_XS.gguf (mradermacher/Qwen3.6-35B-A3B-Fable-5-Distill-heretic-GGUF)",
+      "url": "https://huggingface.co/mradermacher/Qwen3.6-35B-A3B-Fable-5-Distill-heretic-GGUF/resolve/main/Qwen3.6-35B-A3B-Fable-5-Distill-heretic.IQ4_XS.gguf",
+      "size": 18939313856,
+      "sha256": "07cda788c44886b6ed524d91f1a5af3b7e553d06478eb133393c80ba71f563f6",
+      "licence": "Apache-2.0",
+      "save_as": "%DATA%\\models\\model.gguf",
+      "when": "always"
+    },
+    {
+      "id": "mmproj",
+      "name": "Qwen3.6-35B-A3B-Fable-5-Distill-heretic.mmproj-Q8_0.gguf (its picture reader, same repository)",
+      "url": "https://huggingface.co/mradermacher/Qwen3.6-35B-A3B-Fable-5-Distill-heretic-GGUF/resolve/main/Qwen3.6-35B-A3B-Fable-5-Distill-heretic.mmproj-Q8_0.gguf",
+      "size": 614194976,
+      "sha256": "7c63b809deb24a5c987f67bdee0942fa94dfcc1708da6163091a358e23217e6a",
+      "licence": "Apache-2.0",
+      "save_as": "%DATA%\\models\\mmproj.gguf",
+      "when": "always"
+    },
+    {
+      "id": "docker",
+      "name": "Docker Desktop installer (optional: web search, deep research, page and PDF reading, browser, code sandbox)",
+      "url": "https://desktop.docker.com/win/main/amd64/Docker%20Desktop%20Installer.exe",
+      "size": 0,
+      "sha256": "",
+      "signer": "Docker Inc",
+      "licence": "Docker Subscription Service Agreement (accepted in Docker's own installer)",
+      "when": "docker"
+    }
+  ],
+  "images": {
+    "_note": "Pulled by Docker after it's installed, pinned by digest (see research\\docker-compose.yml and app\\browser_proxy.py); the sandbox image is built from sandbox\\Dockerfile.",
+    "local-deep-research": "localdeepresearch/local-deep-research@sha256:f234d87998cb71e5e321f10fc62466689b723b8ac09e3a93ed2e548c6c2d2c4e",
+    "searxng": "searxng/searxng:latest@sha256:6dd0dffc05a75d92bbacd858953b4e93b8f709403c3fb1fb8a33ca8fd02e40a4",
+    "playwright-mcp": "mcr.microsoft.com/playwright/mcp@sha256:34a09f5634672531a7955a6a9ae5a4934aa014ec7afc91606c91a8c060d30c14",
+    "sandbox-base": "python:3.13-slim"
+  }
+}

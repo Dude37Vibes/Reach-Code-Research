@@ -1,0 +1,70 @@
+# Reach's research tools: Local Deep Research (web search and deep research, page and PDF reading) and SearXNG.
+# Started by reach-server.ps1 as compose project "reach" (REACH_COMPOSE_PROJECT): containers
+# reach-local-deep-research-1 and reach-searxng-1. Both images are pinned by digest, so an update can't change them
+# unnoticed. Only the research tool's own web page is published, and only on this PC (127.0.0.1).
+# Adapted from Local Deep Research's docker-compose.yml (MIT): the unused Ollama service is removed.
+
+services:
+  local-deep-research:
+    image: localdeepresearch/local-deep-research@sha256:f234d87998cb71e5e321f10fc62466689b723b8ac09e3a93ed2e548c6c2d2c4e
+    stop_grace_period: 60s
+    networks:
+      - ldr-network
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${REACH_LDR_PORT:-5000}:5000"
+    environment:
+      - LDR_WEB_HOST=0.0.0.0
+      - LDR_WEB_PORT=5000
+      - LDR_DATA_DIR=/data
+      # The research tool uses the model through the Reach gateway with its own key (service-key.txt), which
+      # reach-server.ps1 puts in LDR_LLM_LLAMACPP_API_KEY. The model server itself needs another key.
+      - LDR_LLM_LLAMACPP_URL=http://host.docker.internal:${REACH_GATEWAY_PORT:-8080}/v1
+      - LDR_LLM_LLAMACPP_API_KEY=${LDR_LLM_LLAMACPP_API_KEY:-}
+      - LDR_SEARCH_ENGINE_WEB_SEARXNG_DEFAULT_PARAMS_INSTANCE_URL=http://searxng:8080
+      - LDR_APP_ALLOW_REGISTRATIONS=false
+    volumes:
+      - ldr_data:/data
+      - ${REACH_RESEARCH_SCRIPTS}:/scripts
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - FOWNER
+      - DAC_OVERRIDE
+      - SETUID
+      - SETGID
+    restart: unless-stopped
+    depends_on:
+      searxng:
+        condition: service_started
+
+  searxng:
+    image: searxng/searxng:latest@sha256:6dd0dffc05a75d92bbacd858953b4e93b8f709403c3fb1fb8a33ca8fd02e40a4
+    networks:
+      - ldr-network
+    security_opt:
+      - "no-new-privileges:true"
+    environment:
+      - SEARXNG_SECRET=${REACH_SEARXNG_SECRET}
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/healthz"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    volumes:
+      - ${REACH_SEARXNG_CONFIG}:/etc/searxng
+    restart: unless-stopped
+
+volumes:
+  ldr_data:
+networks:
+  ldr-network:

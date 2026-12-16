@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reach App</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #121214; color: #e8e8ea;
+         font: 15px/1.5 "Segoe UI", system-ui, sans-serif; }
+  .card { width: min(460px, 90vw); padding: 32px; border-radius: 16px; background: #1b1b1f; border: 1px solid #2c2c33; text-align: center; }
+  .wordmark { color: #F5F5F7; font-weight: 300; font-family: "Bahnschrift Light", "Bahnschrift", "Segoe UI Light", "Segoe UI", sans-serif;
+              font-size: 30px; line-height: 1; letter-spacing: .42em; padding: 4px 0 8px .42em; }
+  h1 { font-size: 20px; margin: 14px 0 6px; font-weight: 600; }
+  p { color: #a9a9b2; margin: 0 0 18px; }
+  input { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 10px; border: 1px solid #3a3a44; background: #111114;
+          color: #e8e8ea; font: inherit; margin-bottom: 12px; }
+  button { padding: 10px 18px; border-radius: 10px; border: 0; background: #e8e8ea; color: #111; font: inherit; font-weight: 600; cursor: pointer; }
+  button.link { background: none; color: #a9a9b2; font-weight: 400; text-decoration: underline; margin-top: 10px; }
+  .err { color: #ff8a80; min-height: 1.5em; margin: 10px 0 0; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="wordmark" role="img" aria-label="Reach">REACH</div>
+  <section id="setup" hidden>
+    <h1>Where is Reach?</h1>
+    <p>Type the address of the PC that runs Reach. You sign in on the next page.</p>
+    <input id="server" placeholder="the server PC's name or address, e.g. my-server-pc:8080" autocomplete="off" spellcheck="false">
+    <button id="go">Connect</button>
+    <div class="err" id="err1"></div>
+  </section>
+  <section id="offline" hidden>
+    <h1>Reach isn't answering</h1>
+    <p id="where">Reach App couldn't reach the Reach site. Check that Reach is running on its PC and that this PC is on the same network.</p>
+    <button id="retry">Retry</button><br>
+    <button class="link" id="change">Change the address</button>
+    <div class="err" id="err2"></div>
+  </section>
+</div>
+<script>
+  const k = new URLSearchParams(location.search).get('k');
+  const api = (p, body) => fetch(p, { method: body ? 'POST' : 'GET', headers: { 'X-Reach-Key': k, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined }).then((r) => r.json());
+  const page = location.pathname.replace('/', '') || 'setup';
+  document.getElementById(page === 'offline' ? 'offline' : 'setup').hidden = false;
+  api('/api/state').then((s) => {
+    if (s.server) { document.getElementById('server').value = s.server; document.getElementById('where').textContent = 'Reach App couldn’t reach ' + s.server + '. Check that Reach is running on its PC and that this PC is on the same network.'; }
+  });
+  async function connect() {
+    const b = document.getElementById('go'); b.disabled = true; document.getElementById('err1').textContent = 'Connecting…';
+    const r = await api('/api/server', { server: document.getElementById('server').value });
+    b.disabled = false; document.getElementById('err1').textContent = r.ok ? '' : r.error;
+  }
+  document.getElementById('go').onclick = connect;
+  document.getElementById('server').onkeydown = (e) => { if (e.key === 'Enter') connect(); };
+  document.getElementById('retry').onclick = async () => {
+    const b = document.getElementById('retry'); b.disabled = true; document.getElementById('err2').textContent = 'Trying…';
+    const r = await api('/api/retry', {});
+    b.disabled = false; document.getElementById('err2').textContent = r.ok ? '' : r.error;
+  };
+  document.getElementById('change').onclick = () => api('/api/changeServer', {});
+</script>
+</body>
+</html>

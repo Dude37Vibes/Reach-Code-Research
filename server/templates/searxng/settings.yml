@@ -1,0 +1,12 @@
+# SearXNG settings for Reach: the defaults, plus JSON answers (the research tool reads JSON) and no rate limiter
+# (only the research container on Reach's private Docker network can reach it). The secret key comes from the
+# SEARXNG_SECRET environment variable, generated on this PC at install.
+use_default_settings: true
+search:
+  formats:
+    - html
+    - json
+server:
+  limiter: false
+  public_instance: false
+  image_proxy: false

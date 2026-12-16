@@ -1,0 +1,481 @@
+﻿using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+
+namespace ReachCode
+{
+    /// <summary>The tool service the Reach page uses inside the app window (MCP over HTTP, JSON answers), and the
+    /// small /rc/ API behind the page's Reach App controls: the chat's project folder and mode, approvals, changes
+    /// with Undo and Rewind, the task list and Stop. Every request was already checked by HttpServer: 127.0.0.1 only,
+    /// Origin = the Reach address, and this start's secret.</summary>
+    public partial class CodeService
+    {
+        class Chat
+        {
+            public string Id, Project, Mode = "ask";
+            public int Turn;
+            public bool InstructionsGiven;
+            public Checkpoints Cp;
+            public List<string> Allow = new List<string>();                 // "always allow" in this chat (read-only commands)
+            public List<Dictionary<string, object>> Changes = new List<Dictionary<string, object>>();
+            public List<object> Todos = new List<object>();
+            public List<Dictionary<string, object>> Agents = new List<Dictionary<string, object>>();   // helper agents (2.1)
+        }
+
+        class Pending
+        {
+            public string Id, Chat, Tool;
+            public Dictionary<string, object> Show;
+            public bool CanAlways;
+            public string Answer;                                            // allow | always | deny
+            public readonly ManualResetEvent Done = new ManualResetEvent(false);
+        }
+
+        static readonly string[] Modes = { "ask", "acceptEdits", "plan" };
+        readonly Dictionary<string, Chat> chats = new Dictionary<string, Chat>();
+        readonly Dictionary<string, Pending> pending = new Dictionary<string, Pending>();
+        string current = "new";
+        int running;
+        long stopEpoch;
+        string lastProject;
+        static string ChatsFile { get { return Path.Combine(Paths.Roaming, "chats.json"); } }
+
+        public CodeService()
+        {
+            try
+            {
+                var d = Json.Obj(File.ReadAllText(ChatsFile));
+                lastProject = Json.Str(d, "last");
+                var m = Json.Sub(d, "chats");
+                if (m != null)
+                    foreach (var kv in m)
+                    {
+                        var c = kv.Value as Dictionary<string, object>;
+                        var ch = Get(kv.Key);
+                        ch.Project = Json.Str(c, "project");
+                        var mode = Json.Str(c, "mode", "ask");
+                        ch.Mode = Modes.Contains(mode) ? mode : "ask";
+                    }
+            }
+            catch { }
+        }
+
+        void SaveChats()
+        {
+            try
+            {
+                Dictionary<string, object> m;
+                lock (chats) m = chats.Values.Where(c => c.Project != null || c.Mode != "ask").ToDictionary(c => c.Id, c => (object)Json.D("project", c.Project, "mode", c.Mode));
+                File.WriteAllText(ChatsFile, Json.Write(Json.D("last", lastProject, "chats", m)));
+            }
+            catch (Exception e) { Log.W("save chats: " + e.Message); }
+        }
+
+        Chat Get(string id)
+        {
+            id = string.IsNullOrEmpty(id) ? "new" : Regex.Replace(id, @"[^A-Za-z0-9_.-]", "_");
+            lock (chats)
+            {
+                Chat c;
+                if (!chats.TryGetValue(id, out c))
+                {
+                    c = new Chat { Id = id };
+                    // a new chat's backups get their own folder, so they still undo after the chat is given its id
+                    c.Cp = new Checkpoints { SessionId = "chat-" + (id == "new" ? "new-" + DateTime.UtcNow.Ticks : id) };
+                    Watch(c);
+                    chats[id] = c;
+                }
+                return c;
+            }
+        }
+
+        static void Watch(Chat chat)
+        {
+            chat.Cp.OnChange = ch => { lock (chat.Changes) if (!chat.Changes.Contains(ch)) chat.Changes.Add(ch); };
+        }
+
+        public bool Busy { get { lock (pending) return running > 0 || pending.Count > 0 || Tools.Background.Values.Any(b => !b.P.HasExited); } }
+
+        public void StopAll()
+        {
+            Interlocked.Increment(ref stopEpoch);
+            lock (pending) foreach (var p in pending.Values) { p.Answer = "deny"; p.Done.Set(); }
+            foreach (var id in Tools.Background.Keys.ToList()) Tools.StopCommand(Json.D("id", id));
+        }
+
+        // ---------------------------------------------------------------- HTTP
+        public Response Handle(Request r)
+        {
+            if (r.Path == "/mcp")
+            {
+                if (r.Method == "GET") return new Response { Status = 405, ContentType = "text/plain", Body = Encoding.UTF8.GetBytes("no event stream") };
+                if (r.Method == "DELETE") return Response.JsonOf(Json.D("ok", true));
+                return Mcp(r);
+            }
+            var b = Json.Obj(r.Body) ?? new Dictionary<string, object>();
+            var wanted = Json.Str(b, "chat") ?? r.Q("chat") ?? current;
+            bool known;
+            lock (chats) known = chats.ContainsKey(wanted);
+            var chat = Get(wanted);
+            // A new chat has no id until its first message is sent: what was set while it was "new" (folder, mode, that
+            // first message) moves to the id the page gives it, and "new" starts empty again.
+            if (!known && chat.Id != "new")
+                lock (chats)
+                {
+                    Chat n;
+                    if (chats.TryGetValue("new", out n) && (n.Turn > 0 || n.Project != null))
+                    {
+                        chat.Project = n.Project; chat.Mode = n.Mode; chat.Turn = n.Turn; chat.Allow = n.Allow; chat.Todos = n.Todos;
+                        chat.InstructionsGiven = n.InstructionsGiven;
+                        // the first message's file changes and their backups come along, so Changes, Undo and Rewind see them
+                        chat.Cp = n.Cp; chat.Cp.Turn = n.Turn; Watch(chat);
+                        lock (n.Changes) lock (chat.Changes) chat.Changes.InsertRange(0, n.Changes);
+                        chats.Remove("new");
+                        SaveChats();
+                    }
+                }
+            switch (r.Path)
+            {
+                case "/rc/context":
+                    current = chat.Id;
+                    if (Json.Bool(b, "newTurn", false)) { chat.Turn++; chat.Cp.Turn = chat.Turn; }
+                    return Response.JsonOf(State(chat));
+                case "/rc/state": return Response.JsonOf(State(chat));
+                case "/rc/update":
+                    {
+                        // the Reach App's own updates: show the state; set the mode (auto, ask, off); install now; check now
+                        var m = Json.Str(b, "mode");
+                        if (m != null) App.UpdateMode = m;
+                        if (Json.Bool(b, "install", false)) App.ApproveUpdate();
+                        if (Json.Bool(b, "check", false)) App.CheckNow();
+                        return Response.JsonOf(Json.D("version", App.Version, "mode", App.UpdateMode, "state", App.UpdateState,
+                                                      "offered", App.UpdateVersion, "error", App.UpdateError));
+                    }
+                case "/rc/mode":
+                    {
+                        var m = Json.Str(b, "mode", "ask");
+                        if (!Modes.Contains(m)) return Response.JsonOf(Json.D("error", "Unknown mode."), 400);
+                        chat.Mode = m; SaveChats();
+                        return Response.JsonOf(State(chat));
+                    }
+                case "/rc/pickFolder":
+                    {
+                        // tests (REACH_CODE_HOME) give the folder directly; a normal copy always shows the folder dialog
+                        var p = Paths.TestHome && Json.Str(b, "testPath") != null ? Json.Str(b, "testPath") : App.Window.PickFolder(chat.Project ?? lastProject);
+                        if (p != null) { chat.Project = p; lastProject = p; chat.InstructionsGiven = false; SaveChats(); }
+                        return Response.JsonOf(State(chat));
+                    }
+                case "/rc/decide":
+                    {
+                        Pending p;
+                        lock (pending) pending.TryGetValue(Json.Str(b, "id", ""), out p);
+                        if (p == null) return Response.JsonOf(Json.D("error", "That request is no longer waiting."), 404);
+                        var a = Json.Str(b, "answer", "deny");
+                        if (a == "always" && !p.CanAlways) a = "allow";
+                        p.Answer = a == "allow" || a == "always" ? a : "deny";
+                        p.Done.Set();
+                        return Response.JsonOf(Json.D("ok", true));
+                    }
+                case "/rc/undo":
+                    {
+                        var msg = chat.Cp.Undo(Json.Str(b, "id", ""));
+                        return Response.JsonOf(Json.D("message", msg, "state", State(chat)));
+                    }
+                case "/rc/rewind":
+                    {
+                        // put back every file changed at or after this message, newest first
+                        int turn = Json.Int(b, "turn", int.MaxValue);
+                        List<Dictionary<string, object>> list;
+                        lock (chat.Changes) list = chat.Changes.Where(c => Json.Int(c, "turn", 0) >= turn && !Json.Bool(c, "undone", false)).ToList();
+                        var firstPerFile = list.GroupBy(c => Json.Str(c, "path").ToLowerInvariant()).Select(g => g.First()).ToList();
+                        foreach (var c in firstPerFile) chat.Cp.Undo(Json.Str(c, "id"));
+                        return Response.JsonOf(Json.D("message", firstPerFile.Count == 0 ? "No file changes to put back." : "Put back " + firstPerFile.Count + " file(s) as they were before message " + turn + ".", "state", State(chat)));
+                    }
+                case "/rc/stop":
+                    StopAll();
+                    return Response.JsonOf(Json.D("ok", true));
+                case "/rc/commands":
+                    return Response.JsonOf(Json.D("commands", Commands(chat.Project ?? lastProject), "project", chat.Project ?? lastProject));
+                case "/rc/changes":
+                    return Response.JsonOf(Json.D("changes", ChatChanges(chat), "project", chat.Project ?? lastProject,
+                                                  "git", (chat.Project ?? lastProject) != null && Directory.Exists(Path.Combine(chat.Project ?? lastProject, ".git"))));
+                case "/rc/mention":
+                    return Response.JsonOf(Json.D("files", MentionedFiles(Json.Arr(b, "names"), chat.Project ?? lastProject)));
+            }
+            return Response.JsonOf(Json.D("error", "not found"), 404);
+        }
+
+        Dictionary<string, object> State(Chat c)
+        {
+            List<object> p;
+            lock (pending) p = pending.Values.Where(x => x.Chat == c.Id).Select(x => (object)Json.D("id", x.Id, "tool", x.Tool, "show", x.Show, "canAlways", x.CanAlways)).ToList();
+            List<object> ch;
+            lock (c.Changes) ch = c.Changes.Select(x => (object)Json.D("id", Json.Str(x, "id"), "path", Json.Str(x, "path"), "turn", Json.Int(x, "turn", 0),
+                "time", Json.Str(x, "time"), "undone", Json.Bool(x, "undone", false), "created", !Json.Bool(x, "existed", true), "diff", x.ContainsKey("diff") ? x["diff"] : null)).ToList();
+            return Json.D("chat", c.Id, "project", c.Project ?? lastProject, "projectChosen", c.Project != null, "mode", c.Mode, "modes", Modes, "turn", c.Turn,
+                          "pending", p, "changes", ch, "todos", c.Todos, "running", running, "version", App.Version, "agents", AgentRows(c),
+                          "update", App.UpdateState, "updateError", App.UpdateError);
+        }
+
+        static List<object> AgentRows(Chat c)
+        {
+            lock (c.Agents) return c.Agents.Select(a => (object)Json.D("id", Json.Str(a, "id"), "description", Json.Str(a, "description"), "status", Json.Str(a, "status"),
+                "steps", Json.Int(a, "steps", 0), "seconds", Json.Int(a, "seconds", 0), "started", Json.Str(a, "started"), "turn", Json.Int(a, "turn", 0),
+                "log", ((List<object>)a["log"]).ToList())).ToList();
+        }
+
+        // ---------------------------------------------------------------- MCP
+        Response Mcp(Request r)
+        {
+            var msg = Json.Read(r.Body);
+            if (msg is object[] || msg is System.Collections.ArrayList)
+            {
+                var outs = new List<object>();
+                foreach (var m in (System.Collections.IEnumerable)msg) { var o = One(m as Dictionary<string, object>); if (o != null) outs.Add(o); }
+                return outs.Count == 0 ? new Response { Status = 202 } : Response.JsonOf(outs);
+            }
+            var one = One(msg as Dictionary<string, object>);
+            if (one == null) return new Response { Status = 202 };
+            var resp = Response.JsonOf(one);
+            if (Json.Str(msg as Dictionary<string, object>, "method") == "initialize") resp.Headers["Mcp-Session-Id"] = Text.RandomId(12);
+            return resp;
+        }
+
+        static Dictionary<string, object> Result(object id, object result) { return Json.D("jsonrpc", "2.0", "id", id, "result", result); }
+        static Dictionary<string, object> Error(object id, int code, string message) { return Json.D("jsonrpc", "2.0", "id", id, "error", Json.D("code", code, "message", message)); }
+
+        Dictionary<string, object> One(Dictionary<string, object> m)
+        {
+            if (m == null) return Error(null, -32600, "Invalid request");
+            object id;
+            m.TryGetValue("id", out id);
+            var method = Json.Str(m, "method", "");
+            if (id == null) return null;                                    // a notification
+            var prm = Json.Sub(m, "params") ?? new Dictionary<string, object>();
+            switch (method)
+            {
+                case "initialize":
+                    return Result(id, Json.D("protocolVersion", Json.Str(prm, "protocolVersion", "2025-06-18"),
+                        "capabilities", Json.D("tools", Json.D("listChanged", false)),
+                        "serverInfo", Json.D("name", "reach-code-pc", "title", "Reach App (this PC)", "version", App.Version),
+                        "instructions", "Tools that work on files and run commands on the user's own PC, in the project folder the user chose. " +
+                                        "The user approves changes and commands in the chat."));
+                case "ping": return Result(id, Json.D());
+                case "tools/list": return Result(id, Json.D("tools", ToolList()));
+                case "tools/call":
+                    {
+                        var name = Json.Str(prm, "name", "");
+                        var args = Json.Sub(prm, "arguments") ?? new Dictionary<string, object>();
+                        ToolResult tr;
+                        Interlocked.Increment(ref running);
+                        try { tr = Call(name, args); }
+                        catch (Exception e) { Log.W("tool " + name + ": " + e); tr = ToolResult.Err(e.Message); }
+                        finally { Interlocked.Decrement(ref running); }
+                        var content = new List<object> { Json.D("type", "text", "text", tr.Text) };
+                        return Result(id, Json.D("content", content, "isError", tr.IsError));
+                    }
+            }
+            return Error(id, -32601, "Method not found: " + method);
+        }
+
+        // The list never changes while the app runs, so a chat's tools are the same from its first message to its last.
+        public static readonly string[] ToolNames = { "read_file", "write_file", "edit_file", "multi_edit", "list_dir", "glob", "grep", "run_command", "command_output", "stop_command", "todo_write", "task" };
+        static List<object> toolList;
+        static List<object> ToolList()
+        {
+            if (toolList != null) return toolList;
+            var keep = new[] { "read_file", "write_file", "edit_file", "list_dir", "glob", "grep", "run_command", "command_output", "stop_command", "todo_write" };
+            string json;
+            using (var st = Assembly.GetExecutingAssembly().GetManifestResourceStream("tools.json"))
+            using (var rd = new StreamReader(st)) json = rd.ReadToEnd();
+            var all = Json.Read(json) as System.Collections.IEnumerable;
+            var byName = new Dictionary<string, Dictionary<string, object>>();
+            foreach (var o in all)
+            {
+                var t = o as Dictionary<string, object>;
+                var f = Json.Sub(t, "function") ?? t;
+                byName[Json.Str(f, "name")] = f;
+            }
+            var list = new List<object>();
+            foreach (var n in keep)
+            {
+                Dictionary<string, object> f;
+                if (!byName.TryGetValue(n, out f)) continue;
+                var desc = Json.Str(f, "description", "");
+                if (n == "read_file") desc = "Read a text file from the user's PC (the project folder they chose in the chat header). Returns numbered lines; use offset and limit for long files. The first call in a chat also returns the project's instructions (REACH.md, or the instruction file some other coding agents use) and a short map of its files.";
+                if (n == "run_command") desc += " Commands that change things wait for the user's approval in the chat.";
+                list.Add(Json.D("name", n, "description", desc, "inputSchema", Json.Sub(f, "parameters") ?? Json.D("type", "object")));
+            }
+            list.Insert(3, Json.D("name", "multi_edit",
+                "description", "Make several exact replacements in one file at once, in order. Each old_text must match the file exactly (including indentation) and only once, unless replace_all is true. Nothing is written unless every edit applies.",
+                "inputSchema", Json.D("type", "object", "required", new[] { "path", "edits" }, "properties", Json.D(
+                    "path", Json.D("type", "string", "description", "The file to change."),
+                    "edits", Json.D("type", "array", "items", Json.D("type", "object", "required", new[] { "old_text", "new_text" }, "properties", Json.D(
+                        "old_text", Json.D("type", "string"), "new_text", Json.D("type", "string"), "replace_all", Json.D("type", "boolean"))))))));
+            list.Add(TaskToolSpec());                                   // 2.1: the helper agent, last so the earlier tools keep their place
+            toolList = list;
+            return list;
+        }
+
+        // ---------------------------------------------------------------- one tool call
+        ToolResult Call(string name, Dictionary<string, object> args)
+        {
+            var chat = Get(current);
+            var project = chat.Project ?? lastProject;
+            if (!new[] { "todo_write", "command_output", "stop_command" }.Contains(name) && (project == null || !Directory.Exists(project)))
+                return ToolResult.Err("No project folder is chosen for this chat. Ask the user to choose one with the folder button at the top of the chat (Reach App bar), then try again.");
+            if (name == "todo_write")
+            {
+                chat.Todos = Json.Arr(args, "todos");
+                return ToolResult.Ok("Task list updated (" + chat.Todos.Count + " items). The user sees it above the chat.");
+            }
+            var tool = name;
+            var settings = Settings.Load(project);
+            var d = Permissions.Decide(tool, args, chat.Mode, project, settings, chat.Allow);
+            var command = tool == "run_command" ? Json.Str(args, "command", "") : null;
+            if (tool == "run_command" && d.V == Verdict.Allow && Permissions.IsRisky(command) && !Permissions.IsSafe(command))
+                d = new Decision(Verdict.Ask, "This command could delete, overwrite, send or change something important, so it always asks.");
+            if (chat.Mode == "plan" && d.V == Verdict.Ask && (tool == "run_command" || Permissions.EditTools.Contains(tool)))
+                d = new Decision(Verdict.Deny, "Plan mode is on: only reading and read-only commands. Present your plan to the user; they switch the mode to Ask or Accept edits when they agree.");
+            if (d.V == Verdict.Deny) return ToolResult.Err(d.Reason ?? "Not allowed.");
+            if (d.V == Verdict.Ask)
+            {
+                var answer = Ask(chat, tool, args, project, d.Reason);
+                if (answer == "deny") return ToolResult.Err("The user said no to this. Don't try it again in another way; ask them what they would like instead.");
+                if (answer == "always" && command != null && Permissions.ReadOnlyCommand(command)) chat.Allow.Add("run_command(" + command + ")");
+            }
+            long epoch = Interlocked.Read(ref stopEpoch);
+            chat.Cp.Turn = chat.Turn;
+            var blocked = PreHooks(chat, settings, tool, args, project);
+            if (blocked != null) return blocked;
+            ToolResult r;
+            switch (tool)
+            {
+                case "read_file": r = Tools.ReadFile(args, project); break;
+                case "write_file": r = Tools.WriteFile(args, project, chat.Cp); break;
+                case "edit_file": r = Tools.EditFile(args, project, chat.Cp); break;
+                case "multi_edit": r = MultiEdit(args, project, chat.Cp); break;
+                case "list_dir": r = Tools.ListDir(args, project); break;
+                case "glob": r = Tools.Glob(args, project); break;
+                case "grep": r = Tools.Grep(args, project); break;
+                case "run_command":
+                    {
+                        r = Tools.RunCommand(args, project, () => Interlocked.Read(ref stopEpoch) != epoch, null);
+                        break;
+                    }
+                case "command_output": r = Tools.CommandOutput(args); break;
+                case "stop_command": r = Tools.StopCommand(args); break;
+                case "task": r = RunTask(chat, args, project, epoch); break;
+                default: return ToolResult.Err("Unknown tool: " + tool);
+            }
+            if (r.Display != null && Json.Str(r.Display, "kind") == "diff")
+            {
+                lock (chat.Changes)
+                {
+                    var last = chat.Changes.LastOrDefault(c => string.Equals(Json.Str(c, "path"), Json.Str(r.Display, "path"), StringComparison.OrdinalIgnoreCase));
+                    if (last != null) last["diff"] = Json.D("old", Text.Cap(Json.Str(r.Display, "old", ""), 40000), "new", Text.Cap(Json.Str(r.Display, "new", ""), 40000));
+                }
+            }
+            PostHooks(chat, settings, tool, args, project, r);
+            if (!chat.InstructionsGiven)
+            {
+                chat.InstructionsGiven = true;
+                var head = "Project folder: " + project + "\n" + Tools.ProjectMap(project) + Tools.ProjectInstructions(project);
+                r.Text = head.Trim() + "\n\n---\n" + r.Text;
+            }
+            return r;
+        }
+
+        string Ask(Chat chat, string tool, Dictionary<string, object> args, string project, string reason)
+        {
+            var p = new Pending { Id = "p" + Text.RandomId(6), Chat = chat.Id, Tool = tool };
+            var path = Permissions.EditTools.Contains(tool) ? Tools.Resolve(Json.Str(args, "path", ""), project) : null;
+            if (tool == "run_command")
+            {
+                var cmd = Json.Str(args, "command", "");
+                p.Show = Json.D("kind", "command", "command", cmd, "cwd", Tools.Resolve(Json.Str(args, "cwd", "."), project), "reason", reason, "description", Json.Str(args, "description"));
+                p.CanAlways = Permissions.ReadOnlyCommand(cmd);
+            }
+            else if (tool == "write_file")
+            {
+                string old = "";
+                try { if (File.Exists(path)) old = File.ReadAllText(path); } catch { }
+                p.Show = Json.D("kind", "diff", "path", path, "old", Text.Cap(old, 40000), "new", Text.Cap(Json.Str(args, "content", ""), 40000), "created", !File.Exists(path), "reason", reason);
+            }
+            else if (tool == "edit_file")
+                p.Show = Json.D("kind", "diff", "path", path, "old", Json.Str(args, "old_text", ""), "new", Json.Str(args, "new_text", ""), "reason", reason);
+            else if (tool == "multi_edit")
+                p.Show = Json.D("kind", "edits", "path", path, "edits", Json.Arr(args, "edits"), "reason", reason);
+            else
+                p.Show = Json.D("kind", "tool", "tool", tool, "args", args, "reason", reason);
+            return WaitFor(p);
+        }
+
+        /// <summary>Shows a card in the chat and waits for the user's click; Stop answers no at once.</summary>
+        string WaitFor(Pending p)
+        {
+            lock (pending) pending[p.Id] = p;
+            try
+            {
+                long epoch = Interlocked.Read(ref stopEpoch);
+                // waits for the user's click; Stop answers no at once
+                while (!p.Done.WaitOne(500)) if (Interlocked.Read(ref stopEpoch) != epoch) return "deny";
+                return p.Answer ?? "deny";
+            }
+            finally { lock (pending) pending.Remove(p.Id); }
+        }
+
+        static int Count(string text, string part)
+        {
+            int n = 0, i = 0;
+            while ((i = text.IndexOf(part, i, StringComparison.Ordinal)) >= 0) { n++; i += part.Length; }
+            return n;
+        }
+
+        /// <summary>Several replacements in one file, all or nothing, one checkpoint.</summary>
+        static ToolResult MultiEdit(Dictionary<string, object> a, string project, Checkpoints cp)
+        {
+            var path = Tools.Resolve(Json.Str(a, "path"), project);
+            if (!File.Exists(path)) return ToolResult.Err("No such file: " + path + ". Use write_file to create a new file.");
+            var edits = Json.Arr(a, "edits").OfType<Dictionary<string, object>>().ToList();
+            if (edits.Count == 0) return ToolResult.Err("No edits given.");
+            bool bom, crlf;
+            var original = Text.ReadText(path, out bom, out crlf);
+            var text = original;
+            for (int i = 0; i < edits.Count; i++)
+            {
+                var o = Json.Str(edits[i], "old_text", "");
+                var n = Json.Str(edits[i], "new_text", "");
+                bool all = Json.Bool(edits[i], "replace_all", false);
+                if (o.Length == 0) return ToolResult.Err("Edit " + (i + 1) + ": old_text is empty. Nothing was changed.");
+                int c = Count(text, o);
+                if (c == 0 && crlf && !o.Contains("\r\n") && o.Contains("\n"))
+                {
+                    var o2 = o.Replace("\n", "\r\n");
+                    if (Count(text, o2) > 0) { o = o2; c = Count(text, o2); if (!n.Contains("\r\n")) n = n.Replace("\n", "\r\n"); }
+                }
+                if (c == 0) return ToolResult.Err("Edit " + (i + 1) + ": old_text was not found in " + path + " (after the earlier edits). Nothing was changed. Read the file again and retry.");
+                if (c > 1 && !all) return ToolResult.Err("Edit " + (i + 1) + ": old_text appears " + c + " times. Add more surrounding text to make it unique, or set replace_all. Nothing was changed.");
+                text = all ? text.Replace(o, n) : ReplaceFirst(text, o, n);
+            }
+            cp.Before(path);
+            Text.WriteText(path, text, bom);
+            bool ok;
+            var check = Tools.CheckAfterEdit(path, project, out ok);
+            var r = ToolResult.Ok("Made " + edits.Count + " edit(s) in " + path + "." + (string.IsNullOrEmpty(check) ? "" : "\n" + check));
+            r.Display = Json.D("kind", "diff", "path", path, "old", Text.Cap(original, 150000), "new", Text.Cap(text, 150000));
+            return r;
+        }
+
+        static string ReplaceFirst(string text, string o, string n)
+        {
+            int i = text.IndexOf(o, StringComparison.Ordinal);
+            return i < 0 ? text : text.Substring(0, i) + n + text.Substring(i + o.Length);
+        }
+    }
+}
