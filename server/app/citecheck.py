@@ -16,7 +16,8 @@ import urllib.parse
 
 import nbcore
 
-URL = r"https?://[^\s)\]>\"'`|]+"
+_U = r"[^\s()\]<>\"'`|\u3000-\u3003\u3008-\u3011\u3014-\u301b\uff01\uff08\uff09\uff0c\uff0e\uff1a\uff1b\uff1f\uff5e\uff61-\uff64\u201c\u201d\u2018\u2019]"
+URL = rf"https?://(?:{_U}|\((?:{_U}|\({_U}*\))*\))+"        # with parentheses in pairs; ends at full-width punctuation
 PIECES = re.compile(r"(?P<code>`[^`\n]*`)|(?P<link>!?\[(?P<text>[^\]\n]*)\]\((?P<to>https?://(?:[^\s()]|\([^\s()]*\))+)(?P<title>\s+\"[^\"\n]*\")?\))"
                     r"|(?P<auto><(?P<autourl>" + URL + r")>)|(?P<bare>" + URL + ")", re.I)
 OPEN_LINK = re.compile(r"!?\[[^\]\n]*$|\[[^\]\n]*\]\([^)\n]*$|<?https?://\S*$|`[^`\n]*$", re.I)
@@ -74,7 +75,12 @@ def failed(raw):
     return error or bool(FAILED.match(text)) or len(text) < 20 or len(text) < 2500 and bool(WALL.search(text))
 
 
+MATH = re.compile(r"\$\$.*?\$\$|\\\(.*?\\\)|\\\[.*?\\\]|(?<![\\$\w])\$(?=\S)[^$\n]*?(?<=\S)\$(?!\d)")
+
+
 def _plain(number):
+    if re.fullmatch(r"\d+,(?:\d{1,2}|\d{4,})", number):
+        number = number.replace(",", ".")       # a decimal comma
     n = number.replace(",", "")
     return n.rstrip("0").rstrip(".") if "." in n else n
 
@@ -148,7 +154,7 @@ class Sources:
                 state["fence"] = not state.get("fence")
             elif not state.get("fence"):
                 if self.numbers is not None:
-                    for m in FIGURE.finditer(PIECES.sub(" ", line)):
+                    for m in FIGURE.finditer(MATH.sub(" ", PIECES.sub(" ", line))):
                         if any(n and _plain(n) not in self.numbers for n in m.groups()):
                             self.figures.setdefault(re.sub(r"\s", "", m.group(0)), 1)
                 line = PIECES.sub(self._piece, line)

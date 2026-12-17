@@ -23,7 +23,7 @@ namespace ReachCode
 
     public class BackgroundCommand
     {
-        public string Id, Command;
+        public string Id, Command, Chat;
         public Process P;
         public StringBuilder Out = new StringBuilder();
         public int ReadPos;
@@ -118,9 +118,9 @@ namespace ReachCode
                 if (crlfCount * 2 > lfCount && !content.Contains("\r\n")) content = content.Replace("\n", "\r\n");
             }
             cp.Before(path);
-            Text.WriteText(path, content, enc);
+            var changed = Text.WriteText(path, content, enc);
             cp.After(path);
-            var r = ToolResult.Ok((existed ? "Replaced " : "Created ") + path + " (" + content.Split('\n').Length + " lines).");
+            var r = ToolResult.Ok((existed ? "Replaced " : "Created ") + path + " (" + content.Split('\n').Length + " lines)." + changed);
             r.Display = Json.D("kind", "diff", "path", path, "old", Text.Cap(old, 150000), "new", Text.Cap(content, 150000), "created", !existed);
             return r;
         }
@@ -147,20 +147,21 @@ namespace ReachCode
             int idx = text.IndexOf(oldText, StringComparison.Ordinal);
             if (count == 0 && !all)
             {
-                // forgiving edit (update list 4, B9.1): match line by line ignoring trailing spaces, then indentation
+                // forgiving edit: match line by line ignoring trailing spaces, then indentation
                 string fixedOld, fixedNew; int at;
-                if (LooseMatch(text, oldText, newText, out fixedOld, out fixedNew, out at)) { oldText = fixedOld; newText = fixedNew; idx = at; count = 1; }
+                if (LooseMatch(text, oldText, newText, out fixedOld, out fixedNew, out at)) { oldText = fixedOld; newText = fixedNew; idx = at; count = 1; asGiven = false; }
             }
             if (count == 0)
                 return ToolResult.Err("old_text was not found in " + path + ", even ignoring spaces and indentation." + Nearest(text, oldText));
             if (!asGiven) newText = FileEnds(text, newText);
             if (count > 1 && !all) return ToolResult.Err("old_text appears " + count + " times in " + path + ". Add more surrounding lines so it is unique, or set replace_all to true.");
-            cp.Before(path);
             var result = all ? text.Replace(oldText, newText) : text.Substring(0, idx) + newText + text.Substring(idx + oldText.Length);
-            Text.WriteText(path, result, enc);
+            Text.CheckHolds(path, result, enc);
+            cp.Before(path);
+            var changed = Text.WriteText(path, result, enc);
             cp.After(path);
             int line = text.Substring(0, idx).Count(c => c == '\n') + 1;
-            var r = ToolResult.Ok("Edited " + path + " (" + (all ? count + " places" : "at line " + line) + ").");
+            var r = ToolResult.Ok("Edited " + path + " (" + (all ? count + " places" : "at line " + line) + ")." + changed);
             r.Display = Json.D("kind", "diff", "path", path, "old", oldText, "new", newText, "line", line);
             return r;
         }
@@ -238,7 +239,7 @@ namespace ReachCode
             return sb.ToString();
         }
 
-        /// <summary>Keeps the start and the end of long command output (update list 4, B9.3).</summary>
+        /// <summary>Keeps the start and the end of long command output.</summary>
         public static string HeadTail(string text, int head = 60, int tail = 120)
         {
             var lines = text.Split('\n');
@@ -248,7 +249,7 @@ namespace ReachCode
             return Text.Cap(keep, 30000);
         }
 
-        /// <summary>Removes the search keys and the research tool's settings from a process Reach App starts (B10.3).</summary>
+        /// <summary>Removes the search keys and the research tool's settings from a process Reach App starts.</summary>
         public static void StripSecrets(ProcessStartInfo psi)
         {
             foreach (var k in psi.EnvironmentVariables.Keys.Cast<string>().ToList())
@@ -257,7 +258,7 @@ namespace ReachCode
         }
 
         /// <summary>A short map of the project for the start of a session: folders two levels deep and the top-level
-        /// functions and classes per code file (B9.6).</summary>
+        /// functions and classes per code file.</summary>
         public static string ProjectMap(string project)
         {
             try
@@ -488,7 +489,7 @@ namespace ReachCode
             catch { }
         }
 
-        public static ToolResult RunCommand(Dictionary<string, object> a, string project, Func<bool> cancelled, Action<string> onOutput)
+        public static ToolResult RunCommand(Dictionary<string, object> a, string project, Func<bool> cancelled, Action<string> onOutput, string chat = null)
         {
             var command = Json.Str(a, "command", "");
             if (command.Trim().Length == 0) return ToolResult.Err("No command given.");
@@ -506,7 +507,7 @@ namespace ReachCode
             if (Json.Bool(a, "background", false))
             {
                 var id = "cmd" + Text.RandomId(3);
-                var bc = new BackgroundCommand { Id = id, Command = command, P = p };
+                var bc = new BackgroundCommand { Id = id, Command = command, P = p, Chat = chat };
                 p.OutputDataReceived += (s, e) => { if (e.Data != null) lock (bc.Out) bc.Out.Append(e.Data).Append('\n'); };
                 p.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (bc.Out) bc.Out.Append(e.Data).Append('\n'); };
                 Background[id] = bc;
@@ -565,27 +566,6 @@ namespace ReachCode
             foreach (var p in Waiting.Keys) KillTree(p);
         }
 
-        // ---------------- notebook (.reach\notebook.md in the project) ----------------
-        public static ToolResult NotebookRead(string project)
-        {
-            var f = Path.Combine(project, ".reach", "notebook.md");
-            if (!File.Exists(f)) return ToolResult.Ok("The project notebook is empty. Save decisions, findings, the plan and progress with notebook_add.");
-            return ToolResult.Ok(Text.Cap(File.ReadAllText(f), 40000));
-        }
-
-        public static ToolResult NotebookAdd(Dictionary<string, object> a, string project)
-        {
-            var dir = Path.Combine(project, ".reach");
-            Directory.CreateDirectory(dir);
-            var f = Path.Combine(dir, "notebook.md");
-            var section = Json.Str(a, "section", "note");
-            var text = Json.Str(a, "text", "").Trim();
-            if (text.Length == 0) return ToolResult.Err("Nothing to save.");
-            if (!File.Exists(f)) File.WriteAllText(f, "# Project notebook (kept by Reach App)\n\n", new UTF8Encoding(false));
-            File.AppendAllText(f, "- [" + section + ", " + DateTime.Now.ToString("yyyy-MM-dd HH:mm") + "] " + text.Replace("\n", "\n  ") + "\n", new UTF8Encoding(false));
-            return ToolResult.Ok("Saved to the project notebook.");
-        }
-
         // ---------------- project instructions ----------------
         public static string ProjectInstructions(string project)
         {
@@ -598,7 +578,7 @@ namespace ReachCode
             return sb.ToString();
         }
 
-        // 2.1: a line "@path" in an instructions file brings in that file too (relative to the file it is in), up to three
+        // A line "@path" in an instructions file brings in that file too (relative to the file it is in), up to three
         // levels deep, only from inside the project folder or the user's own .reach folder, 60,000 characters in all.
         static readonly Regex ImportLine = new Regex(@"^[ \t]*@([^\s@][^\r\n]*?)[ \t]*\r?$", RegexOptions.Multiline);
         static void AppendInstructions(StringBuilder sb, string f, string project, HashSet<string> seen, int depth)
@@ -607,7 +587,7 @@ namespace ReachCode
             {
                 f = Path.GetFullPath(f);
                 if (!File.Exists(f) || !seen.Add(f) || sb.Length > 60000) return;
-                var text = Text.Cap(File.ReadAllText(f), 20000);
+                var text = Text.Cap(Text.Read(f), 20000);
                 sb.Append("\n\n## Instructions from " + f + "\n" + text);
                 if (depth >= 3) return;
                 foreach (Match m in ImportLine.Matches(text))
@@ -652,21 +632,38 @@ namespace ReachCode
         /// <summary>Remembers what the file looked like after the change, so that Undo can tell whether the user edited it since.</summary>
         public void After(string path)
         {
-            try { var sha = Text.FileSha(path); lock (Changes) { var c = Newest(path); if (c != null) c["sha"] = sha; } }
+            try { var sha = Text.FileSha(path); lock (Changes) { var c = Newest(path); if (c != null) c["sha"] = sha; } Save(); }
             catch (Exception e) { Log.W("checkpoint: " + e.Message); }
         }
         Dictionary<string, object> Newest(string path)
         {
             return Changes.LastOrDefault(c => !Json.Bool(c, "undone", false) && string.Equals(Json.Str(c, "path"), path, StringComparison.OrdinalIgnoreCase));
         }
-        string KeepUsers(string path)
+        /// <summary>Every version of the file that undoing the changes from number first on would lose: what the user wrote between two
+        /// of Reach's changes (it is in the backup the later one made) and after the last one. Copies each and says where; "" when there is none.</summary>
+        string KeepUsers(string path, int first)
         {
-            var c = Newest(path);
-            var sha = c == null ? null : Json.Str(c, "sha", "");
-            if (string.IsNullOrEmpty(sha) || !File.Exists(path) || Text.FileSha(path) == sha) return "";
+            var said = "";
+            Dictionary<string, object> last = null;
+            foreach (var c in Changes.Skip(first).Where(c => !Json.Bool(c, "undone", false) && string.Equals(Json.Str(c, "path"), path, StringComparison.OrdinalIgnoreCase)))
+            {
+                if (last != null) said += KeepOne(path, last, Json.Str(c, "backup"), "before Reach's change at " + Json.Str(c, "time"));
+                last = c;
+            }
+            return last == null ? "" : said + KeepOne(path, last, path, "since");
+        }
+        string KeepOne(string path, Dictionary<string, object> change, string file, string when)
+        {
+            if (file == null || !File.Exists(file)) return "";
+            var now = Text.FileSha(file);
+            var sha = Json.Str(change, "sha", "");
+            if (now == sha) return "";
+            // not noted what Reach wrote (the app ended in that moment, or the change failed): only the file as it was before is known
+            var before = Json.Str(change, "backup");
+            if (sha.Length == 0 && before != null && File.Exists(before) && Text.FileSha(before) == now) return "";
             var copy = Path.Combine(Dir, "yours-" + Text.RandomId(4) + "-" + Path.GetFileName(path));
-            File.Copy(path, copy);
-            return " You had changed this file yourself since; that version is kept as " + copy + ".";
+            File.Copy(file, copy);
+            return (sha.Length > 0 ? " You had changed this file yourself " : " You may have changed this file yourself ") + when + "; that version is kept as " + copy + ".";
         }
 
         // The list of changes sits beside their backups, for after a restart.
@@ -674,7 +671,7 @@ namespace ReachCode
         public bool Saved { get { return File.Exists(ListFile); } }
         public void Save()
         {
-            try { lock (Changes) File.WriteAllText(Path.Combine(Dir, "changes.json"), Json.Write(Json.D("changes", Changes))); }
+            try { lock (Changes) Text.Replace(Path.Combine(Dir, "changes.json"), Json.Write(Json.D("changes", Changes))); }
             catch (Exception e) { Log.W("save changes: " + e.Message); }
         }
         public void Load()
@@ -683,15 +680,18 @@ namespace ReachCode
             catch (Exception e) { Log.W("load changes: " + e.Message); }
         }
 
-        public string Undo(string id)
+        public string Undo(string id) { string kept; return Undo(id, out kept); }
+        /// <summary>kept: where the user's own versions of the file are, or "".</summary>
+        public string Undo(string id, out string kept)
         {
+            kept = "";
             lock (Changes)
             {
                 int i = Changes.FindIndex(c => Json.Str(c, "id") == id);
                 if (i < 0) return "That change was not found.";
                 var target = Changes[i];
                 var path = Json.Str(target, "path");
-                var kept = KeepUsers(path);   // if this fails, nothing is undone
+                kept = KeepUsers(path, i);   // if this fails, nothing is undone
                 // undo this change and any later change to the same file, newest first
                 for (int j = Changes.Count - 1; j >= i; j--)
                 {
@@ -706,15 +706,5 @@ namespace ReachCode
             }
         }
 
-        public string UndoTurn(int turn)
-        {
-            List<Dictionary<string, object>> list;
-            lock (Changes) list = Changes.Where(c => Json.Int(c, "turn", -1) == turn && !Json.Bool(c, "undone", false)).ToList();
-            if (list.Count == 0) return "Nothing to undo in that step.";
-            var first = list.GroupBy(c => Json.Str(c, "path").ToLowerInvariant()).Select(g => g.First()).ToList();
-            var kept = "";
-            foreach (var c in first) { var r = Undo(Json.Str(c, "id")); int at = r.IndexOf(" You had changed", StringComparison.Ordinal); if (at >= 0) kept += "\n" + Json.Str(c, "path") + ":" + r.Substring(at); }
-            return "Undid " + first.Count + " file(s)." + kept;
-        }
     }
 }

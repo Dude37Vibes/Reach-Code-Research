@@ -9,6 +9,7 @@ import base64, json, os, re, sys, time, traceback, urllib.parse, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import paths  # noqa: E402
 import nbcore  # noqa: E402
+import officeconv  # noqa: E402
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 DATA_DIR = paths.DATA
@@ -21,7 +22,7 @@ class ToolError(Exception):
 
 def http_get(url, accept="application/json", limit=20_000_000, timeout=40, headers=None):
     # Every tool download goes through netguard.safe_get: public addresses only, each redirect checked, and the
-    # connection made to the checked address (second layer behind the gateway's check; merge fix 5).
+    # connection made to the checked address (second layer behind the gateway's check).
     import netguard
     h = {"User-Agent": UA, "Accept": accept}
     h.update(headers or {})
@@ -144,10 +145,32 @@ FILES_TOOLS = [
 ]
 
 
+def file_text(fp):
+    """The readable text of a file: Office files converted, other files that aren't text refused."""
+    short = os.path.basename(fp)
+    if fp.lower().endswith((".docx", ".docm", ".xlsx", ".xlsm", ".pptx", ".pptm", ".doc", ".xls", ".ppt")):
+        made = fp + ".reach.md"
+        if os.path.isfile(made) and os.path.getmtime(made) >= os.path.getmtime(fp):
+            fp = made
+        else:
+            with open(fp, "rb") as f:
+                try:
+                    return officeconv.to_markdown(f.read(), short)
+                except officeconv.ConvertError as e:
+                    raise ToolError(f"{short}: {e}")
+    with open(fp, "rb") as f:
+        data = f.read()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", "replace")
+    if b"\0" in data[:8000] or data.startswith(b"%PDF"):
+        raise ToolError(f"{short} isn't a text file. Work with it in code_run, with its name in \"files\".")
+    return data.decode("utf-8-sig", "replace")
+
+
 def files_call(name, args):
     user, chat, path = ctx_of(args)
     if name == "save":
-        fp = nbcore.file_path(path, args["name"])
+        fp = nbcore.stored(os.path.join(path, "files"), args["name"])      # a file from before 1.6.9 may have another name on the disk
         mode = "a" if args.get("append") else "w"
         with open(fp, mode, encoding="utf-8") as f:
             f.write(args.get("content", ""))
@@ -158,8 +181,7 @@ def files_call(name, args):
             raise ToolError("No such file. Use files_list.")
         if fp.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")):
             return "That is a picture: look at it with image_view."
-        with open(fp, encoding="utf-8", errors="replace") as f:
-            return page_text(f.read(), args.get("offset", 0))
+        return page_text(file_text(fp), args.get("offset", 0))
     if name == "list":
         files = nbcore.list_files(path)
         out = "\n".join(f"- {f['name']} ({f['size']} bytes, {f['modified']})" for f in files) or "No files in this chat yet."
@@ -194,9 +216,6 @@ def image_call(name, args):
         raise ToolError("Give a source.")
     if re.match(r"^https?://", src, re.I):
         data, ctype, final = http_get(src, accept="image/avif,image/webp,image/png,image/jpeg,*/*", limit=15_000_000)
-        if args.get("save_as"):
-            with open(nbcore.file_path(path, args["save_as"]), "wb") as f:
-                f.write(data)
     else:
         fp = find_file(user, chat, path, src)
         if not os.path.exists(fp):
@@ -211,6 +230,8 @@ def image_call(name, args):
         else:
             raise ToolError(f"That link did not return a picture (got {ctype or 'unknown type'}). If it is a web page, open it with the browser and use the picture's own link.")
     b64 = base64.b64encode(data).decode()
+    if args.get("save_as") and re.match(r"^https?://", src, re.I):
+        final += ", saved as " + nbcore.keep_file(path, args["save_as"], data)      # a different file with that name stays
     return f"Picture from {final} ({len(data)} bytes, {mime}):\ndata:{mime};base64,{b64}"
 
 
@@ -454,7 +475,7 @@ JOBS_TOOLS = [
 ]
 
 
-def internal(path, payload):
+def internal(path, payload, timeout=30):
     with open(os.path.join(DATA_DIR, "internal.key"), encoding="utf-8") as f:
         key = f.read().strip()
     try:
@@ -464,14 +485,14 @@ def internal(path, payload):
         port = 8080
     req = urllib.request.Request(f"http://127.0.0.1:{port}/reach/internal/" + path, data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json", "X-Reach-Internal": key}, method="POST")
-    with urllib.request.urlopen(req, timeout=30) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
 
 def near(query, texts):
     """How near each text is in meaning, or None when that search is off or not answering (words still work)."""
     try:
-        return internal("rank", {"query": query, "texts": texts}).get("scores")
+        return internal("rank", {"query": query, "texts": texts}, 15).get("scores")
     except (OSError, ValueError):
         return None
 
@@ -487,7 +508,7 @@ def jobs_call(name, args):
 
 
 # ======================= code sandbox =======================
-# One Docker container per chat (image reach-sandbox:1, built by sandbox\build-sandbox.bat at install):
+# One Docker container per chat (image reach-sandbox:1, built by build-sandbox.ps1 when Reach starts and it isn't there):
 # no network, no host folders, read-only system, memory/CPU/process limits, private /work that is
 # wiped when the container is removed after an hour without use. Files the code writes are copied
 # into the chat's files, so they can be shown (charts) or downloaded (documents).
@@ -497,11 +518,13 @@ import hashlib, shutil, subprocess, threading  # noqa: E402
 DOCKER = paths.DOCKER
 SB_IMAGE = "reach-sandbox:1"
 SB_IDLE = 3600
+SB_STOP_AT = 5_000_000      # bytes a run may print before it is stopped
+SB_COPY_AT = 50_000_000     # bytes of one file copied out of the sandbox
 SB_MAX_OUT = 15000
 SB_STATE = os.path.join(DATA_DIR, "sandbox-last-use.json")
 SB_SHOW = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 SB_CHECK = (".xlsx", ".xlsm", ".docx", ".pptx", ".csv")
-_sb_lock = threading.Lock()
+_sb_lock = threading.RLock()     # over looking for, starting, marking and removing sandboxes
 
 CODE_TOOLS = [
     ("run", "Run Python 3.13 in this chat's private sandbox (no internet, no access to the user's PC). "
@@ -520,10 +543,48 @@ CODE_TOOLS = [
 ]
 
 
-def _docker(args, timeout=60, stdin=None):
-    r = subprocess.run([DOCKER] + args, input=stdin, capture_output=True, timeout=timeout,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    return r.returncode, r.stdout, r.stderr
+class TooMuch(Exception):
+    pass
+
+
+def _docker(args, timeout=60, stdin=None, most=SB_STOP_AT):
+    """(exit code, output, errors). More than `most` bytes of either ends the command with TooMuch, so no run can fill this PC's memory."""
+    p = subprocess.Popen([DOCKER] + args, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    got, over = {1: bytearray(), 2: bytearray()}, []
+
+    def read(n, pipe):
+        while True:
+            b = pipe.read1(1 << 16)
+            if not b:
+                return
+            if len(got[n]) + len(b) > most:
+                over.append(n)
+                p.kill()
+                return
+            got[n] += b
+
+    def write():
+        try:
+            p.stdin.write(stdin)
+            p.stdin.close()
+        except OSError:
+            pass
+    threads = [threading.Thread(target=read, args=x, daemon=True) for x in ((1, p.stdout), (2, p.stderr))]
+    if stdin is not None:
+        threads.append(threading.Thread(target=write, daemon=True))
+    for t in threads:
+        t.start()
+    try:
+        p.wait(timeout)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        raise
+    for t in threads:
+        t.join(10)
+    if over:
+        raise TooMuch
+    return p.returncode, bytes(got[1]), bytes(got[2])
 
 
 def _sb_name(user, chat):
@@ -537,15 +598,24 @@ def _sb_touch(name):
         nbcore.write_json(SB_STATE, st)
 
 
+def _sb_janitor():
+    while True:
+        time.sleep(600)
+        try:
+            sb_cleanup()
+        except Exception:  # noqa: BLE001  (Docker is busy or closed: the next round)
+            traceback.print_exc(file=sys.stderr)
+
+
 def sb_cleanup():
     """Remove sandbox containers that have not been used for an hour (their /work goes with them)."""
-    try:
-        code, out, _ = _docker(["ps", "-a", "--filter", "label=reach.sandbox=1", "--format", "{{.Names}}"], 30)
-    except Exception:  # noqa: BLE001
-        return
-    if code != 0:
-        return
     with _sb_lock:
+        try:
+            code, out, _ = _docker(["ps", "-a", "--filter", "label=reach.sandbox=1", "--format", "{{.Names}}"], 30)
+        except Exception:  # noqa: BLE001
+            return
+        if code != 0:
+            return
         st = nbcore.start_over(SB_STATE, {})
         now_t = time.time()
         for name in out.decode().split():
@@ -572,7 +642,7 @@ def _sb_ensure(name):
     if code != 0:
         msg = err.decode(errors="replace").strip()
         if "No such image" in msg or "Unable to find image" in msg or "pull access denied" in msg:
-            raise ToolError("The sandbox image is not built yet. Ask the user to run \"Rebuild the code sandbox\" from the Reach Server Start menu folder.")
+            raise ToolError("The code sandbox isn't built yet. Reach builds it in the background when it starts (this needs the internet and some minutes): ask the user to restart Reach, then try again later.")
         if "docker daemon" in msg.lower() or "pipe" in msg.lower():
             raise ToolError("Docker is not running, so the sandbox can't start. Ask the user to start Reach again.")
         raise ToolError("Could not start the sandbox: " + msg[:400])
@@ -595,9 +665,10 @@ def code_call(name, args):
         raise ToolError("Give some code to run.")
     timeout = max(5, min(int(args.get("timeout") or 60), 300))
     box = _sb_name(user, chat)
-    sb_cleanup()
-    _sb_ensure(box)
-    _sb_touch(box)
+    with _sb_lock:
+        _sb_ensure(box)
+        _sb_touch(box)
+    given = []
     for fname in args.get("files") or []:
         fp = find_file(user, chat, path, fname)   # chat files, project files, or a fresh upload
         if not os.path.isfile(fp):
@@ -608,13 +679,18 @@ def code_call(name, args):
                                    120, stdin=fh.read())
         if code != 0:
             raise ToolError(f"Could not copy {fname} into the sandbox: {err.decode(errors='replace')[:300]}")
+        given.append(os.path.basename(fp))
     t0 = time.time()
     try:
-        code, out, err = _docker(["exec", "-i", box, "timeout", "-k", "5", str(timeout), "python", "/opt/reach/runner.py"],
+        code, out, err = _docker(["exec", "-i", box, "timeout", "-k", "5", str(timeout), "python", "/opt/reach/runner.py", json.dumps(given)],
                                  timeout + 30, stdin=src.encode("utf-8"))
     except subprocess.TimeoutExpired:
         _docker(["rm", "-f", box], 60)
         raise ToolError(f"The code did not finish within {timeout} s; the sandbox was reset (its files are gone).")
+    except TooMuch:
+        _docker(["exec", box, "sh", "-c", "trap '' TERM; kill -TERM -1; sleep 1; kill -KILL -1"], 30)
+        raise ToolError(f"Stopped: the code printed more than {SB_STOP_AT // 1_000_000} MB. Print less, or write it to a file. Files in /work are kept.")
+    _sb_touch(box)
     secs = time.time() - t0
     out_t = out.decode("utf-8", "replace")
     err_t = err.decode("utf-8", "replace")
@@ -640,13 +716,24 @@ def code_call(name, args):
     pics = []
     saved = []
     to_check = []
+    used = set()
     base = "/reach/notebook/" + urllib.parse.quote(os.path.basename(path)) + "/file/"
     for f in files:
-        if f.get("size", 0) > 50_000_000:
+        if f.get("more"):
+            saved.append(f"- and {f['more']} more new files that were not copied. Put many files into one .zip, then it is copied.")
+            continue
+        if f.get("size", 0) > SB_COPY_AT:
             saved.append(f"- {f['name']}: too large to copy ({f['size'] // 1_000_000} MB)")
             continue
-        target = nbcore.file_path(path, f["name"])   # sub-folders are flattened into the file name
-        c2, data2, e2 = _docker(["exec", box, "cat", "--", "/work/" + f["name"]], 120)
+        target = nbcore.file_path(path, f["name"])
+        if target.lower() in used:                   # a/x.csv and b/x.csv
+            target = nbcore.file_path(path, f["name"].replace("/", "-"))
+        used.add(target.lower())
+        try:
+            c2, data2, e2 = _docker(["exec", box, "cat", "--", "/work/" + f["name"]], 120, most=SB_COPY_AT)
+        except TooMuch:
+            saved.append(f"- {f['name']}: too large to copy")
+            continue
         if c2 != 0:
             saved.append(f"- {f['name']}: could not copy ({e2.decode(errors='replace')[:200]})")
             continue
@@ -654,15 +741,16 @@ def code_call(name, args):
             fh.write(data2)
         fname = os.path.basename(target)
         link = base + urllib.parse.quote(fname)
+        shown = fname.replace("[", "(").replace("]", ")")
         if fname.lower().endswith(SB_SHOW):
-            saved.append(f"- {fname} ({f['size']:,} bytes). Show it with: ![{fname}]({link})")
+            saved.append(f"- {fname} ({f['size']:,} bytes). Show it with: ![{shown}]({link})")
             if len(pics) < 2 and f["size"] < 3_000_000:
                 with open(target, "rb") as fh:
                     data = fh.read()
                 mime = next((mm for sig, mm in MAGIC if data.startswith(sig)), "image/png")
                 pics.append(f"data:{mime};base64," + base64.b64encode(data).decode())
         else:
-            saved.append(f"- {fname} ({f['size']:,} bytes). Link: [{fname}]({link})")
+            saved.append(f"- {fname} ({f['size']:,} bytes). Link: [{shown}]({link})")
             if fname.lower().endswith(SB_CHECK) and len(to_check) < 4:
                 to_check.append(f["name"])
     if saved:
@@ -808,16 +896,16 @@ def chats_call(name, args):
 
 def find_file(user, chat, path, name):
     """A file a tool was asked for: this chat's files, then its project's knowledge files, then fresh uploads."""
-    fp = nbcore.file_path(path, name)
+    fp = nbcore.stored(os.path.join(path, "files"), name)
     if os.path.isfile(fp):
         return fp
     try:
-        pf = reachdata.proj_file_for_chat(user, chat, nbcore.safe_name(name))
+        pf = reachdata.proj_file_for_chat(user, chat, name)
     except ValueError:
         pf = None
     if pf:
         return pf
-    up = nbcore.file_path(nbcore.nb_dir(user, "_uploads"), name)
+    up = nbcore.stored(os.path.join(nbcore.nb_dir(user, "_uploads"), "files"), name)
     if os.path.isfile(up):
         os.makedirs(os.path.dirname(fp), exist_ok=True)
         shutil.copyfile(up, fp)
@@ -935,6 +1023,8 @@ def tool_list(tools):
 def main():
     server = sys.argv[1]
     tools, handler = SERVERS[server]
+    if server == "code":
+        threading.Thread(target=_sb_janitor, daemon=True).start()
     out = sys.stdout.buffer
 
     def send(msg):

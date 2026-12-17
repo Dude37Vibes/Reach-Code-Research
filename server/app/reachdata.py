@@ -4,13 +4,22 @@ Everything lives under <data>\\reach-data, one folder per account. Writes go thr
 so a half-written file is never read.
 """
 import paths  # noqa: E402
-import json, os, re, secrets, sqlite3, threading, time
+import functools, json, os, re, secrets, sqlite3, threading, time
 
 import nbcore
 
 DATA = paths.DATA
 DB = os.path.join(DATA, "reach.db")
-_lock = threading.Lock()
+_lock = nbcore.SharedLock("accounts")
+
+
+def _whole(change):
+    """The function's load, change and save are one step for the gateway and all tool servers."""
+    @functools.wraps(change)
+    def run(*a, **k):
+        with _lock:
+            return change(*a, **k)
+    return run
 
 
 def now():
@@ -36,10 +45,7 @@ def _read(path, default):
 
 def _write(path, obj):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    nbcore.write_json(path, obj)
 
 
 def _newid():
@@ -72,8 +78,9 @@ def mem_save(user, m, changed=False):
         _write(_mem_path(user), m)
 
 
+@_whole
 def mem_add(user, text, source="chat", pending=False):
-    """pending: the turn had web content, so the item waits for the user's Keep (update list 4, B5)."""
+    """pending: the turn had web content, so the item waits for the user's Keep."""
     text = " ".join(str(text or "").split())[:MEM_MAX_TEXT]
     if not text:
         raise ValueError("Give the thing to remember.")
@@ -94,6 +101,7 @@ def mem_add(user, text, source="chat", pending=False):
     return it
 
 
+@_whole
 def mem_update(user, mid, text, pending=False):
     """pending: the new text waits for the user's Keep; the old text stays in use until then."""
     text = " ".join(str(text or "").split())[:MEM_MAX_TEXT]
@@ -122,6 +130,7 @@ def mem_pending(user):
     return out
 
 
+@_whole
 def mem_resolve(user, mid, keep):
     m = mem_load(user)
     for it in m["items"]:
@@ -145,6 +154,7 @@ def mem_resolve(user, mid, keep):
     raise ValueError(f"No memory item {mid}.")
 
 
+@_whole
 def mem_delete(user, mid):
     m = mem_load(user)
     before = len(m["items"])
@@ -154,14 +164,19 @@ def mem_delete(user, mid):
     mem_save(user, m, changed=True)
 
 
+@_whole
 def mem_set_enabled(user, on):
     m = mem_load(user)
     m["enabled"] = bool(on)
     mem_save(user, m, changed=True)
 
 
+@_whole
 def mem_clear(user):
-    m = mem_load(user)
+    try:
+        m = mem_load(user)
+    except ValueError:      # damaged (a copy is kept): this is the way out. One that is only in use raises OSError and stays.
+        m = {"enabled": True, "next": 1, "rev": int(time.time())}
     m["items"] = []
     mem_save(user, m, changed=True)
 
@@ -289,6 +304,14 @@ def proj_save(user, meta):
     return meta
 
 
+@_whole
+def proj_change(user, pid, change):
+    """change(meta) alters the project as it is now."""
+    meta = proj_get(user, pid)
+    change(meta)
+    return proj_save(user, meta)
+
+
 def proj_create(user, name):
     name = " ".join(str(name or "").split())[:80]
     if not name:
@@ -314,6 +337,7 @@ def proj_for_chat(user, chat):
     return None
 
 
+@_whole
 def proj_set_chat(user, chat, pid):
     if not re.fullmatch(r"[A-Za-z0-9-]{8,80}", str(chat or "")):
         raise ValueError("No chat open.")
@@ -352,14 +376,22 @@ def _proj_text_path(fp):
     return conv if os.path.exists(conv) else None
 
 
+@_whole
 def proj_add_file(user, pid, name, data, to_markdown=None):
     d = proj_files_dir(user, pid)
     os.makedirs(d, exist_ok=True)
-    name = os.path.basename(name.replace("\\", "/"))
-    name = re.sub(r"[^A-Za-z0-9 ._()-]+", "-", name).strip(" .")[:120]
-    if not name:
-        raise ValueError("Bad file name.")
+    given = os.path.basename(str(name or "").replace("\\", "/"))
+    name = nbcore.safe_name(given)
+    if name != given:               # another file can end up with the same name; only the same name replaces a file
+        stem, ext = os.path.splitext(name)
+        for n in range(2, 1000):
+            if not os.path.exists(os.path.join(d, name)) or _same(os.path.join(d, name), data):
+                break
+            tail = f" ({n})" + ext
+            name = stem[:120 - len(tail)] + tail
     fp = os.path.join(d, name)
+    if os.path.exists(fp + ".reach.md"):
+        os.remove(fp + ".reach.md")     # the text of the version before
     with open(fp, "wb") as f:
         f.write(data)
     if to_markdown and not name.lower().endswith(TEXT_EXT):
@@ -370,6 +402,13 @@ def proj_add_file(user, pid, name, data, to_markdown=None):
         except Exception:  # noqa: BLE001  (pictures, PDFs and other files are kept for tools, not inlined)
             pass
     return name
+
+
+def _same(fp, data):
+    if os.path.getsize(fp) != len(data):
+        return False
+    with open(fp, "rb") as f:
+        return f.read() == data
 
 
 def proj_delete_file(user, pid, name):
@@ -414,7 +453,7 @@ def proj_file_for_chat(user, chat, name):
     p = proj_for_chat(user, chat)
     if not p:
         return None
-    fp = os.path.join(proj_files_dir(user, p["id"]), os.path.basename(str(name)))
+    fp = nbcore.stored(proj_files_dir(user, p["id"]), name)
     return fp if os.path.isfile(fp) else None
 
 
@@ -447,9 +486,11 @@ def _branch(obj):
 
 
 def chat_is_private(user, cid):
-    """A chat whose notebook was imported from a .reachnb file is not shown to other chats."""
-    import nbcore
-    return nbcore.is_private(nbcore.nb_dir(user, cid))
+    """A chat whose notebook was imported from a .reachnb file is not shown to other chats, nor one whose notebook can't be read."""
+    try:
+        return nbcore.is_private(nbcore.nb_dir(user, cid))
+    except (OSError, ValueError):
+        return True
 
 
 def chat_texts(user, exclude=None):
@@ -658,6 +699,7 @@ def _skill_name(name):
     return n
 
 
+@_whole
 def skills_list(user):
     s = _read(_skills_path(user), None)
     if s is None:
@@ -680,6 +722,7 @@ def skill_get(user, name):
     raise ValueError(f"No skill called {n}. Skills: " + ", ".join(i["name"] for i in skills_list(user) if i.get("enabled", True)))
 
 
+@_whole
 def skill_save(user, name, description, body, old_name=None, enabled=True):
     n = _skill_name(name)
     description = " ".join(str(description or "").split())[:300]
@@ -707,6 +750,7 @@ def skill_save(user, name, description, body, old_name=None, enabled=True):
     return n
 
 
+@_whole
 def skill_delete(user, name):
     n = _skill_name(name)
     items = [it for it in skills_list(user) if it["name"] != n]
@@ -734,15 +778,25 @@ def sched_list(user):
     return (_read(_sched_path(user), None) or {"items": []})["items"]
 
 
+_skipped = set()      # schedule files that were named in the log
+
+
 def sched_all():
-    """Every account's tasks: [(user, task)]."""
+    """Every account's tasks: [(user, task)]. One account's damaged file doesn't stop the others' tasks; nothing read here is written back."""
     out = []
     d = os.path.join(DATA, "schedules")
     if os.path.isdir(d):
         for fn in os.listdir(d):
             if fn.endswith(".json"):
-                for t in (_read(os.path.join(d, fn), None) or {"items": []})["items"]:
-                    out.append((fn[:-5], t))
+                try:
+                    items = (_read(os.path.join(d, fn), None) or {"items": []})["items"]
+                    _skipped.discard(fn)
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    if fn not in _skipped:
+                        print(f"scheduled tasks: {fn} is left out: {e}", flush=True)
+                        _skipped.add(fn)
+                    continue
+                out += [(fn[:-5], t) for t in items]
     return out
 
 
@@ -779,6 +833,7 @@ def sched_next(t, after=None):
     return None
 
 
+@_whole
 def sched_save(user, task):
     items = sched_list(user)
     name = " ".join(str(task.get("name") or "").split())[:80]
@@ -817,6 +872,7 @@ def sched_save(user, task):
     return t
 
 
+@_whole
 def sched_update(user, tid, **changes):
     items = sched_list(user)
     for t in items:
@@ -828,6 +884,7 @@ def sched_update(user, tid, **changes):
     raise ValueError("No such scheduled task.")
 
 
+@_whole
 def sched_delete(user, tid):
     _sched_write(user, [t for t in sched_list(user) if t["id"] != tid])
 

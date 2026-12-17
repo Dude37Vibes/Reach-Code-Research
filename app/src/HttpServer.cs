@@ -44,22 +44,11 @@ namespace ReachCode
         public int Port;
         public Func<Request, Response> Handler;
         public string Key;
-        readonly List<BlockingCollection<string>> clients = new List<BlockingCollection<string>>();
-        public DateTime LastClientSeen = DateTime.Now;
-
-        public int WantedPort;   // after an update, the same port, so the open window reconnects on its own
 
         public void Start()
         {
-            listener = null;
-            // the wanted port can stay busy for a moment after the old copy exits: retry for up to 10 s
-            for (int i = 0; WantedPort > 0 && i < 20 && listener == null; i++)
-            {
-                var l = new TcpListener(IPAddress.Loopback, WantedPort);
-                try { l.Start(); listener = l; }
-                catch (SocketException e) { if (i == 19) Log.W("port " + WantedPort + " busy: " + e.Message); else Thread.Sleep(500); }
-            }
-            if (listener == null) { listener = new TcpListener(IPAddress.Loopback, 0); listener.Start(); }
+            listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
             Port = ((IPEndPoint)listener.LocalEndpoint).Port;
             var t = new Thread(() =>
             {
@@ -75,14 +64,6 @@ namespace ReachCode
             });
             t.IsBackground = true;
             t.Start();
-        }
-
-        public int ClientCount { get { lock (clients) return clients.Count; } }
-
-        public void Broadcast(object evt)
-        {
-            var line = "data: " + Json.Write(evt) + "\n\n";
-            lock (clients) foreach (var c in clients) c.TryAdd(line);
         }
 
         static string ReadLine(Stream s)
@@ -159,9 +140,7 @@ namespace ReachCode
                         string k;
                         req.Headers.TryGetValue("X-Reach-Key", out k);
                         if ((k ?? req.Q("k")) != Key) { Write(s, Response.JsonOf(Json.D("error", "forbidden"), 403)); return; }
-                        LastClientSeen = DateTime.Now;
                     }
-                    if (req.Path == "/api/events") { Events(c, s); return; }
                     Response resp;
                     try { resp = Handler(req); }
                     catch (Exception e) { Log.W("handler " + req.Path + ": " + e); resp = Response.JsonOf(Json.D("error", e.Message), 500); }
@@ -206,28 +185,5 @@ namespace ReachCode
             s.Flush();
         }
 
-        void Events(TcpClient c, Stream s)
-        {
-            var q = new BlockingCollection<string>(10000);
-            lock (clients) clients.Add(q);
-            try
-            {
-                c.SendTimeout = 15000;
-                var hb = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n: hello\n\n");
-                s.Write(hb, 0, hb.Length);
-                s.Flush();
-                while (true)
-                {
-                    string line;
-                    if (!q.TryTake(out line, 15000)) line = ": ping\n\n";
-                    var b = Encoding.UTF8.GetBytes(line);
-                    s.Write(b, 0, b.Length);
-                    s.Flush();
-                    LastClientSeen = DateTime.Now;
-                }
-            }
-            catch (Exception) { }
-            finally { lock (clients) clients.Remove(q); }
-        }
     }
 }

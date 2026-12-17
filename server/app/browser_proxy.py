@@ -3,10 +3,11 @@
 Starts the Playwright browser server in Docker and sits between it and the chat:
   * offers only the browser actions Reach really uses (smaller tool list on every message)
   * long page snapshots come in parts; browser_snapshot_more gives the next part
+  * opening a page, or going back to one, gives its text at once (the browser server alone names only a file)
   * screenshots are passed on as pictures the model can look at
   * adds browser_reverse_image_search (Google Lens, Bing, Yandex)
 """
-import json, os, re, subprocess, sys, threading, queue, urllib.parse
+import json, os, re, subprocess, sys, threading, time, queue, urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import paths  # noqa: E402
@@ -28,6 +29,7 @@ MOVING = {"browser_navigate", "browser_navigate_back", "browser_click", "browser
 KEEP = ["browser_navigate", "browser_navigate_back", "browser_snapshot", "browser_click", "browser_type",
         "browser_press_key", "browser_take_screenshot", "browser_find"]
 CAP = 8000
+ANSWER_WITHIN = 280         # seconds, a little less than the model server waits
 HIDDEN_CODE_TOOL = "browser_run_code_unsafe"
 
 EXTRA_TOOLS = [
@@ -52,7 +54,7 @@ for (const a of document.querySelectorAll('a[href]')) {
   if (/(google|gstatic|bing|microsoft|yandex|ya\.ru|msn)\./.test(h)) continue;
   const text = (a.innerText || a.getAttribute('aria-label') || a.title || '').replace(/\s+/g, ' ').trim();
   if (text.length < 3 || seen.has(href)) continue;
-  seen.add(href); links.push(text.slice(0, 140) + ' â€” ' + href);
+  seen.add(href); links.push(text.slice(0, 140) + ' - ' + href);
   if (links.length >= 30) break;
 }
 const body = (document.body ? document.body.innerText : '').replace(/\n{2,}/g, '\n').slice(0, 1500);
@@ -61,20 +63,17 @@ return 'Page: ' + document.title + ' (' + location.href + ')\nText at top of pag
 
 ENGINES = {
     "google": {
-        "url": "https://lens.google.com/uploadbyurl?url={u}",
         "upload": "await page.goto('https://images.google.com/', {waitUntil: 'domcontentloaded'});"
                   "const b = page.locator('[aria-label=\"Search by image\"], [aria-label=\"Search by Image\"]').first();"
                   "if (await b.count()) await b.click();"
                   "await page.locator('input[type=file]').first().setInputFiles(FILE);",
     },
     "bing": {
-        "url": "https://www.bing.com/images/search?view=detailv2&iss=sbi&form=SBIVSP&sbisrc=UrlPaste&q=imgurl:{u}",
         "upload": "await page.goto('https://www.bing.com/images/feed', {waitUntil: 'domcontentloaded'});"
                   "await page.waitForTimeout(1500);"
                   "await page.locator('#sb_fileinput, input[type=file]').first().setInputFiles(FILE);",
     },
     "yandex": {
-        "url": "https://yandex.com/images/search?rpt=imageview&url={u}",
         "upload": "await page.goto('https://yandex.com/images/', {waitUntil: 'domcontentloaded'});"
                   "await page.waitForTimeout(1500);"
                   "await page.locator('input[type=file]').first().setInputFiles(FILE);",
@@ -85,6 +84,10 @@ ENGINES = {
 def safe_part(text, default):
     text = re.sub(r"[^A-Za-z0-9._-]+", "-", str(text or "")).strip("-.")
     return text[:80] or default
+
+
+class Gone(BaseException):       # past every "except Exception" on the way
+    """The browser's container ended or hangs. This program then ends too, and the model server starts both again."""
 
 
 class Child:
@@ -113,11 +116,18 @@ class Child:
         if mid is None:
             self.next_id += 1
             mid = self.next_id
-        self.send({"jsonrpc": "2.0", "id": mid, "method": method, "params": params})
+        until = time.time() + ANSWER_WITHIN
+        try:
+            self.send({"jsonrpc": "2.0", "id": mid, "method": method, "params": params})
+        except OSError:
+            raise Gone("The browser stopped and is started again. Try once more in a moment.") from None
         while True:
-            msg = self.q.get()
+            try:
+                msg = self.q.get(timeout=max(1, until - time.time()))
+            except queue.Empty:
+                raise Gone("The browser didn't answer for more than 4 minutes and is started again. Try once more in a moment.") from None
             if msg is None:
-                raise RuntimeError("The browser server stopped.")
+                raise Gone("The browser stopped and is started again. Try once more in a moment.")
             if msg.get("id") == mid and ("result" in msg or "error" in msg):
                 return msg
             if "method" in msg and "id" in msg:  # a request from the browser server: answer it plainly
@@ -126,6 +136,22 @@ class Child:
 
 
 last_full = {"text": ""}
+in_use = {"by": None}       # (account, chat) whose page and sign-ins the browser holds
+
+
+def hand_over(child, args):
+    """There is one browser for everyone. When another chat or account wants it, its pages, cookies and stored text are
+    thrown away first. True when that happened."""
+    ctx = args.pop("_ctx", None) or {}
+    who = (str(ctx.get("user") or ""), str(ctx.get("chat") or ""))
+    before, in_use["by"] = in_use["by"], who
+    if before in (None, who):
+        return False
+    last_full["text"] = ""
+    res = child.request("tools/call", {"name": "browser_close", "arguments": {}})     # with --isolated nothing outlives this
+    if "error" in res or res["result"].get("isError"):
+        raise Gone("The browser could not be emptied after another chat used it, so it is started again. Try once more in a moment.")
+    return True
 
 
 def convert_result(result):
@@ -154,9 +180,23 @@ def result_url(result):
     return m.group(1) if m else None
 
 
+def with_page(child, result):
+    """The answer to opening a page, with the page's text: the same snapshot that browser_snapshot gives. None when the page
+    has meanwhile gone to an address on this PC or the home network."""
+    snap = child.request("tools/call", {"name": "browser_snapshot", "arguments": {}})
+    shown = snap.get("result") or {}
+    if "error" in snap or shown.get("isError"):
+        return result
+    if not page_ok(child, shown):
+        return None
+    said = "\n".join(p.get("text", "") for p in result.get("content") or [] if p.get("type") == "text")
+    keep = [s.strip() for s in re.split(r"(?m)^(?=### )", said) if not re.match(r"### (?:Page|Snapshot)\b", s) and s.strip()]
+    return {"content": ([{"type": "text", "text": "\n".join(keep)}] if keep else []) + (shown.get("content") or [])}
+
+
 def page_ok(child, result):
     """After an action that can change the page: if the browser ended up on this PC or the home network
-    (for example a public page redirecting to the router), go back, or to a blank page (update list 4, B2)."""
+    (for example a public page redirecting to the router), go back, or to a blank page."""
     url = result_url(result)
     if not url:
         try:
@@ -192,13 +232,12 @@ def reverse_search(child, args):
     ctx = args.get("_ctx") or {}
     src = (args.get("source") or "").strip()
     wanted = [e.strip().lower() for e in (args.get("engines") or "yandex,bing,google").split(",") if e.strip()]
-    is_url = bool(re.match(r"^https?://", src, re.I))
     tmp_file = None
-    if is_url:  # search engines no longer accept image links reliably: download, then upload the file
+    if re.match(r"^https?://", src, re.I):  # search engines no longer accept image links reliably: download, then upload the file
         import hashlib, urllib.request
         if netguard.check_redirects(src):
             return {"content": [{"type": "text", "text": netguard.REFUSAL}], "isError": True}
-        try:   # netguard.safe_get: every redirect checked, connection made to the checked address (merge fix 5)
+        try:   # netguard.safe_get: every redirect checked, connection made to the checked address
             data, _, _ = netguard.safe_get(src, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0 Safari/537.36",
                                                          "Accept": "image/*,*/*"}, limit=15_000_000, timeout=40)
         except netguard.Refused:
@@ -212,7 +251,6 @@ def reverse_search(child, args):
         host_path = tmp_file = os.path.join(tmp_dir, name)
         with open(host_path, "wb") as f:
             f.write(data)
-        is_url = False
     else:
         name = os.path.basename(src.replace("\\", "/"))
         host_path = os.path.join(paths.NOTEBOOK, safe_part(ctx.get("user"), "local"), safe_part(ctx.get("chat"), "unsorted"), "files", name)
@@ -234,14 +272,10 @@ def reverse_search(child, args):
         if eng not in ENGINES:
             continue
         spec = ENGINES[eng]
-        if is_url:
-            nav = f"await page.goto({json.dumps(spec['url'].format(u=urllib.parse.quote(src, safe='')))}, {{waitUntil: 'domcontentloaded'}});"
-        else:
-            nav = ("let before = '';" + spec["upload"].replace("FILE", json.dumps(container_path))
-                   .replace("setInputFiles(", "setInputFiles(", 1))
-            nav = nav.replace("await page.locator(", "before = page.url(); await page.locator(", 1) if "before = page.url()" not in nav else nav
-            nav += (" await page.waitForURL(u => u.toString() !== before, {timeout: 25000}).catch(() => {});"
-                    " if (page.url() === before) return 'NO_RESULTS_PAGE';")
+        nav = "let before = '';" + spec["upload"].replace("FILE", json.dumps(container_path))
+        nav = nav.replace("await page.locator(", "before = page.url(); await page.locator(", 1)
+        nav += (" await page.waitForURL(u => u.toString() !== before, {timeout: 25000}).catch(() => {});"
+                " if (page.url() === before) return 'NO_RESULTS_PAGE';")
         code = ("async (page) => { " + nav +
                 " await page.waitForLoadState('networkidle', {timeout: 15000}).catch(() => {});"
                 " await page.waitForTimeout(2500);"
@@ -302,6 +336,11 @@ def main():
                 params = msg.get("params") or {}
                 name = params.get("name")
                 args = dict(params.get("arguments") or {})
+                ctx = args.get("_ctx")
+                if hand_over(child, args) and name not in ("browser_navigate", "browser_reverse_image_search"):
+                    send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text":
+                          "Another chat has used the browser since, so this chat's page is closed. Open its address again with browser_navigate."}], "isError": True}})
+                    continue
                 if name == "browser_snapshot_more":
                     full = last_full["text"]
                     off = max(0, int(args.get("offset") or 0))
@@ -316,9 +355,8 @@ def main():
                         text = part
                     send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}], "isError": False}})
                 elif name == "browser_reverse_image_search":
-                    send({"jsonrpc": "2.0", "id": mid, "result": reverse_search(child, args)})
+                    send({"jsonrpc": "2.0", "id": mid, "result": reverse_search(child, {**args, "_ctx": ctx})})
                 elif name in KEEP:
-                    args.pop("_ctx", None)
                     if name == "browser_navigate":
                         target = str(args.get("url") or "").strip()
                         if target and not re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I):
@@ -329,17 +367,27 @@ def main():
                     res = child.request("tools/call", {"name": name, "arguments": args})
                     if "error" in res:
                         send({"jsonrpc": "2.0", "id": mid, "error": res["error"]})
-                    elif name in MOVING and not page_ok(child, res["result"]):
+                        continue
+                    result = res["result"]
+                    ok = name not in MOVING or page_ok(child, result)
+                    if ok and name in ("browser_navigate", "browser_navigate_back") and not result.get("isError"):
+                        result = with_page(child, result)
+                        ok = result is not None
+                    if not ok:
                         send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text":
                               "The page tried to go to an address on this PC or the home network, so the browser went back. "
                               + netguard.REFUSAL}], "isError": True}})
                     else:
-                        send({"jsonrpc": "2.0", "id": mid, "result": convert_result(res["result"])})
+                        send({"jsonrpc": "2.0", "id": mid, "result": convert_result(result)})
                 else:
                     send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": f"Unknown browser tool {name}"}], "isError": True}})
             else:
                 res = child.request(method, msg.get("params") or {}, mid)
                 send(res)
+        except Gone as e:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": str(e)}], "isError": True}})
+            subprocess.run([DOCKER, "rm", "-f", NAME], capture_output=True, stdin=subprocess.DEVNULL, timeout=60)
+            os._exit(1)
         except Exception as e:  # noqa: BLE001
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": str(e)}})
 

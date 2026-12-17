@@ -6,7 +6,7 @@
 
 **A research and coding agent that runs at home, with its own client.**
 
-Reach gives you the kind of workflow you get from cloud-based coding agents that work directly on your own computer: it reads, edits and runs files in your project on the machine you are working on. The difference is that nothing leaves your house. One computer on your home network is the server: it runs the model and the agent. Every other device on your network can then use it for research or coding.
+Reach gives you the kind of workflow you get from cloud-based coding agents that work directly on your own computer: it reads, edits and runs files in your project on the machine you are working on. The difference is that the model runs on your own PC, and your files and chats are stored on your own computers. Only what a web search, a page visit, a picture search, a download or an update check needs goes out to the internet. One computer on your home network is the server: it runs the model and the agent. Every other device on your network can then use it for research or coding.
 
 ## Two files in every release
 
@@ -15,17 +15,19 @@ Reach gives you the kind of workflow you get from cloud-based coding agents that
 | `Reach-Server-Setup-x.y.z.exe` | the one PC that runs the model (ideally the one with the best NVIDIA graphics card) | **Reach Server**: the model, its tools, saved chats and notebooks, and the web page every device opens |
 | `Reach-App-Setup-x.y.z.exe` | each Windows computer you code on | **Reach App**: the desktop app that lets the agent read, edit and run files in your project on that computer |
 
-Each release also has `manifest.json`, which lists the size and SHA-256 of both files.
+Each release also has `manifest.json`, which lists the size and SHA-256 of both files and of each add-on's zip.
 
 ## Two ways to use it
 
 - **Research**: just a browser. Open `http://<server-pc>:8080` on any phone, tablet or computer at home, sign in, and ask. Reach searches the web, reads pages and PDFs, runs deep research jobs, keeps a notebook per chat and remembers what you ask it to.
-  - **Quick or deep:** when a question first needs the web, two buttons ask how far to go. *Quick* uses at most 4 searches and 4 pages and stops as soon as the sources agree. *Deep* checks many sources and shows what it is doing. Say "quick" or "thoroughly" in your question, or set a default on the Account page, and it doesn't ask.
+  - **Quick or deep:** when a question first needs the web, two buttons ask how far to go. *Quick* uses at most 4 searches and 4 pages and stops as soon as the sources agree. *Deep* makes a plan, opens the pages, checks that each quote really stands on its page, and leaves out what isn't confirmed. The check shows that a page says something, not that it is true. It takes up to 30 minutes by default, and the page has to stay open meanwhile. You can change the limit or switch these checks off on the Account page. Say "quick" or "thoroughly" in your question, or set a default on the Account page, and it doesn't ask.
+  - **Leak protection:** once a chat has read something from outside, such as a web page or a file, Reach checks each search and page visit: when it would send out a piece of your memory, instructions, project files or something like a password, the chat shows you the exact text first. It doesn't notice reworded text.
   - **Open sources, no key needed:** papers and books (Crossref, DOAJ), the Library of Congress, the saved copies of a page or a whole site (Internet Archive, Common Crawl), and free CC0 textures, 3D models and skies from Poly Haven.
   - **Search by meaning (optional):** an admin can switch it on on the Account page (one 146 MB download). Memory, notebooks, earlier chats and project files are then also found when they use other words than your question. It runs on the processor and uses no graphics memory.
-- **Coding**: install the Reach App on the computer you work on, point it at the server, choose a project folder, and Reach works in it: reading, editing, running commands and tests, with your approval as you choose (ask every time, accept edits, auto, or plan first).
+- **Coding**: install the Reach App on the computer you work on, point it at the server, choose a project folder, and Reach works in it: reading, editing, running commands and tests, with your approval as you choose (ask every time, accept edits, or plan first).
   - **Code navigation for Python (optional add-on):** Reach finds where a name is defined and everywhere it is used, and lists problems in a file, with a language server that understands the code. Install it with the Reach App button at the top of a chat (one 16 MB download).
   - **Checks its own work:** a syntax error is pointed out right after the edit that made it, and Reach is told to run your project's tests or build, and to have a larger change reviewed by a helper, before it calls the work done. `"selfCheck": false` in a settings file (`.reach\settings.json` in the project) switches this off.
+  - **Thorough, for one message at a time:** Reach makes several separate attempts in temporary copies of your project, checks them with the project's own tests or build, compares them and shows you one change to approve. It takes up to 45 minutes by default. Choose it in the Reach App bar; switch it off or change the time limit in the **Reach App** panel.
 
 ## What Reach is not
 
@@ -67,9 +69,9 @@ Both parts update themselves from this repository's GitHub releases, and only fr
 
 - **Reach Server** checks every 6 hours. A newer server installer is downloaded, checked against the release's `manifest.json`, and installed the next time nobody is using Reach. If the new version doesn't start, it goes back to the previous one by itself. The Account page shows the installed version and the result of the last update. Set `[updates] mode` in `server.ini`, or use the Account page: `auto` (default), `ask` (shows an Install button), or `off`.
 - **Add-ons** are optional extras a release may bring. After an update, one you don't have is offered once; "No thanks" lasts until the next version. Install or remove them any time with the **Reach App** button. The first is the **CS2 map builder**: Reach builds a Counter-Strike 2 map in Blender while you watch, then writes and compiles it. **The map builder is partly tested:** building in Blender 4.5, writing the map file and compiling it without lighting work, but baked lighting (it needs a graphics card with ray tracing) and playing a map in Counter-Strike 2 have not been tried yet. It is optional, and nothing is installed without your click. It needs Blender 4.5 LTS, Counter-Strike 2 and its Workshop Tools on the PC with the Reach App. You install those yourself (all are in Steam); the add-on's list shows what is found and what is still missing.
-- **Reach App** checks at start and every few hours and installs when no command is running. Click **Reach App** in the chat's tool bar for its version and the same three choices.
+- **Reach App** checks at start and every few hours and installs when it has not been used for five minutes. Click **Reach App** in the chat's tool bar for its version and the same three choices.
 
-**What you are trusting.** Updates and installs trust exactly two things: this GitHub repository's releases (over HTTPS, from GitHub's own servers), and the SHA-256 values in the release's `manifest.json`. Releases are not separately code-signed in 1.0. Everything the installer fetches from elsewhere (llama.cpp, the CUDA runtime, Python, the model, the container images) is pinned by SHA-256 or digest in [`server/externals.json`](server/externals.json) and [`server/research/docker-compose.yml`](server/research/docker-compose.yml), which ship inside the program files, and is fetched only from the hosts listed there. Docker Desktop's installer changes with every Docker release, so it is checked by its Windows code signature (Docker Inc) instead.
+**What you are trusting.** Updates and installs trust exactly two things: this GitHub repository's releases (over HTTPS, from GitHub's own servers), and the SHA-256 values in the release's `manifest.json`. Releases are not separately code-signed. Everything the installer fetches from elsewhere (llama.cpp, the CUDA runtime, Python, the model, the container images) is pinned by SHA-256 or digest in [`server/externals.json`](server/externals.json) and [`server/research/docker-compose.yml`](server/research/docker-compose.yml), which ship inside the program files, and is fetched only from the hosts listed there. The code sandbox is the exception: it is built on your PC from Docker's current `python:3.13-slim` image and the current versions of its Python packages. Two downloads are optional and start only when you switch them on: the small model for search by meaning, pinned in the same `externals.json`, and the code checker `ty` of the Python navigation add-on, pinned in [its `addon.json`](addons/python-navigation/addon.json). Docker Desktop's installer changes with every Docker release, so it is checked by its Windows code signature (Docker Inc) instead.
 
 ## What the installer downloads
 
@@ -87,7 +89,7 @@ Inside the containers, a few Python packages are installed from PyPI on first us
 ## Where things live
 
 - **Program files:** `%LOCALAPPDATA%\Programs\Reach Server` by default: `versions\<x.y.z>\` (Reach itself; updates add a new folder and keep the previous one for going back), `llama\`, `python\`, and `reach.ps1`, which the shortcuts run.
-- **Data:** `%LOCALAPPDATA%\Reach` by default: `models\`, `reach-data\` (accounts, chats, memory, skills, keys and logs), `notebook\`, `settings\server.ini` and `backups\`. Updates never touch it.
+- **Data:** `%LOCALAPPDATA%\Reach` by default: `models\`, `reach-data\` (accounts, chats, memory, skills, keys and logs), `notebook\`, `settings\server.ini` and `backups\`. Updates never touch your chats, notebooks or `server.ini`.
 - **Reach App:** `%LOCALAPPDATA%\Programs\ReachCode` (program) and `%APPDATA%\ReachCode`, `%LOCALAPPDATA%\ReachCode` (settings, sessions, checkpoints). Your sign-in to the server is stored encrypted for your Windows account.
 - Passwords are stored only as salted hashes. Reach's internal keys are created on first start, readable only by your Windows account, and never shown.
 

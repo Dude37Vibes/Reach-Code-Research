@@ -72,7 +72,7 @@ namespace ReachCode
 
     public static class Paths
     {
-        // REACH_CODE_HOME (tests only, 1.2.4): when set, the program, its data, the sign-in and the settings all live
+        // REACH_CODE_HOME (tests only): when set, the program, its data, the sign-in and the settings all live
         // under that folder, and nothing outside it is touched: no shortcuts, no uninstall entry, no other copy stopped.
         // When it is not set, every path below is exactly as before.
         public static readonly string Home = ReadHome();
@@ -88,7 +88,6 @@ namespace ReachCode
         public static string Roaming { get { return Dir(TestHome ? Path.Combine(Home, "roaming") : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ReachCode")); } }
         public static string Local { get { return Dir(TestHome ? Path.Combine(Home, "local") : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ReachCode")); } }
         public static string Install { get { return TestHome ? Path.Combine(Home, "program") : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "ReachCode"); } }
-        public static string Sessions { get { return Dir(Path.Combine(Local, "sessions")); } }
         public static string Checkpoints { get { return Dir(Path.Combine(Local, "checkpoints")); } }
         public static string LogFile { get { return Path.Combine(Local, "reach-code.log"); } }
         public static string Dir(string p) { Directory.CreateDirectory(p); return p; }
@@ -171,12 +170,45 @@ namespace ReachCode
             crlf = s.Contains("\r\n");
             return s;
         }
-        /// <summary>Writes in the file's own encoding; as UTF-8 when the new text has letters that encoding can't hold.</summary>
-        public static void WriteText(string path, string content, Encoding enc)
+        /// <summary>The whole file as text, in its own encoding and without a byte order mark.</summary>
+        public static string Read(string path)
+        {
+            var b = File.ReadAllBytes(path);
+            return Detect(b).GetString(b).TrimStart('\uFEFF');
+        }
+        static bool Holds(Encoding enc, string content) { return enc.GetString(enc.GetBytes(content)) == content; }
+        static readonly System.Text.RegularExpressions.Regex Several = new System.Text.RegularExpressions.Regex("[\u00C2-\u00DF][\u0080-\u00BF]|[\u00E0-\u00EF][\u0080-\u00BF]{2}|[\u00F0-\u00F4][\u0080-\u00BF]{3}");
+        /// <summary>Stops an edit that would turn a file holding both UTF-8 and other bytes into UTF-8: every accent in it would be garbled for good.</summary>
+        public static void CheckHolds(string path, string content, Encoding enc)
+        {
+            if (enc is UTF8Encoding || enc is UnicodeEncoding || Holds(enc, content) || !File.Exists(path)) return;
+            var raw = Encoding.GetEncoding(28591).GetString(File.ReadAllBytes(path));
+            var found = Several.Matches(raw).Cast<System.Text.RegularExpressions.Match>().ToList();
+            // A clean Windows file can hold such a pair by chance (a capital letter before a quotation mark). What gives UTF-8 away is an
+            // accent or curly quote written in it (they begin with C3 or E2), or that the pairs outnumber the other letters.
+            if (found.Any(m => m.Value[0] == '\u00C3' || m.Value[0] == '\u00E2') || found.Count > raw.Count(c => c >= '\u0080') - found.Sum(m => m.Length))
+                throw new IOException(path + " holds a mix of UTF-8 and other bytes. This change has letters that need UTF-8, and writing the file so would garble the accents it has. Nothing was changed. Leave those letters out, or ask the user whether the file may be repaired first.");
+        }
+        /// <summary>Writes in the file's own encoding; as UTF-8 when the new text has letters that encoding can't hold. Returns a sentence about that, or "".</summary>
+        public static string WriteText(string path, string content, Encoding enc)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
-            if (enc.GetString(enc.GetBytes(content)) != content) enc = new UTF8Encoding(false);
+            var said = "";
+            if (!Holds(enc, content))
+            {
+                // Windows PowerShell 5.1 reads a script without a mark in the Windows code page
+                bool mark = System.Text.RegularExpressions.Regex.IsMatch(path, @"\.(ps1|psm1|psd1)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                enc = new UTF8Encoding(mark);
+                said = " The file was in the Windows code page, which can't hold some of the new letters, so it is now UTF-8" + (mark ? " with a byte order mark" : "") + ".";
+            }
             File.WriteAllText(path, content, enc);
+            return said;
+        }
+        /// <summary>Writes a small file so that it is whole at any moment: beside it first, then in its place.</summary>
+        public static void Replace(string path, string content)
+        {
+            File.WriteAllText(path + ".new", content);
+            if (File.Exists(path)) File.Replace(path + ".new", path, null); else File.Move(path + ".new", path);
         }
         public static string FileSha(string path)
         {

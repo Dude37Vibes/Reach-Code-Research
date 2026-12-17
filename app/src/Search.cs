@@ -89,7 +89,7 @@ namespace ReachCode
                     if (fi.Length > 1024 * 1024 || fi.Length == 0) continue;
                     var bytes = File.ReadAllBytes(f);
                     if (Text.LooksBinary(bytes)) continue;
-                    text = Encoding.UTF8.GetString(bytes);
+                    text = Text.Detect(bytes).GetString(bytes).TrimStart('\uFEFF');
                 }
                 catch { continue; }
                 var low = text.ToLowerInvariant();

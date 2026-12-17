@@ -3,7 +3,8 @@
 The first time a question needs the web, the chat page shows two buttons and the search waits for the click. There are
 no buttons when the user's own words already say it ("quick", "deep", "thoroughly") or the account has a default.
   quick: a few searches and pages, then the answer. The limit is kept here, so it doesn't depend on the model.
-  deep:  as many sources as it takes, with a line on the page that says why that is slower and what it is doing.
+  deep:  as many sources as it takes, with a line on the page that says why that is slower and what it is doing. Unless
+         it is switched off, deepwork.py then does the whole question, and the page shows its plan.
 Only questions asked in the chat page (also inside the Reach App) come through here; background jobs and scheduled
 tasks always work thoroughly.
 """
@@ -31,10 +32,16 @@ _lock = threading.Lock()
 _turns = {}                # (user, chat) -> the question being worked on
 
 _WORK = r"(?:web |online |internet )?(?:search|research|look|dive|dig|check|answer|lookup|summary|overview|question|version)"
-_QUICK = re.compile(r"\bquickly\b|\bquick(?:,| and)? (?:\w+ )?" + _WORK + r"|^\W*quick\s*[:,-]|\b(?:make|keep) it (?:quick|short|brief)\b|\bbriefly\b"
-                    r"|\bfast answer\b|\bsearch (?:quick|fast)\b|\bquick(?: please)?\W*$", re.I | re.M)
-_DEEP = re.compile(r"\bthorough(?:ly)?\b|\bdeep(?:er|ly)?(?:,| and)? (?:\w+ )?" + _WORK + r"|\bdeep-?(?:search|research|dive)\b|\bin[- ]depth\b|\bexhaustive(?:ly)?\b"
-                   r"|\b(?:go|dig|look|search) deep(?:er|ly)?\b|^\W*deep\s*[:,-]|\bsearch everywhere\b|\bdetailed research\b|\bdeep(?: please)?\W*$", re.I | re.M)
+# a line that ends with the word says it only when there is little else on it, or after a comma or colon ("3 feet deep" doesn't)
+_ENDS = r"(?:^(?!.*\d)[^\w\n]*(?:\w+[^\w\n]+){{0,2}}|[,:]\s*){}(?: please)?\W*$"
+_QUICK = re.compile(r"\bquickly\b|\bquick(?:,| and)? " + _WORK + r"|^\W*quick\s*[:,-]|\b(?:make|keep) it (?:quick|short|brief)\b|\bbriefly\b"
+                    r"|\bfast answer\b|\bsearch (?:quick|fast)\b|" + _ENDS.format("quick"), re.I | re.M)
+_DEEP = re.compile(r"\bthorough(?:ly)?\b|\bdeep(?:er|ly)?(?:,| and)? " + _WORK + r"|\bdeep-?(?:search|research|dive)\b|\bin-depth\b|\bexhaustive(?:ly)?\b"
+                   r"|\b(?:go|dig|look|search) deep(?:er|ly)?\b|^\W*deep\s*[:,-]|\bsearch everywhere\b|\bdetailed research\b|" + _ENDS.format("deep"), re.I | re.M)
+
+
+# what reach-code.js (THOROUGH_LINE) adds to a message that is sent with the coding mode Thorough
+_CODING = re.compile(r"\n\n\[Thorough is on for this message\..*?follow what the report says\.\]", re.S)
 
 
 def wording(text):
@@ -60,9 +67,19 @@ def set_default(user, value):
         nbcore.write_json(FILE, d)
 
 
-def _new(text):
-    return {"text": text, "depth": None, "why": "", "asked": 0, "seen": 0, "event": threading.Event(), "start": time.time(),
+def _new(text, coding=False):
+    return {"text": text, "coding": coding, "depth": None, "why": "", "asked": 0, "seen": 0, "event": threading.Event(), "start": time.time(),
             "searches": 0, "pages": 0, "unread": 0, "now": "", "running": 0, "model": 0, "n": 0, "run_start": 0, "run_base": None, "run_last": None, "told": False}
+
+
+def _talk(msgs, text_of):
+    """The last messages before the question, in short: "and the other one?" needs them."""
+    out = []
+    for m in [m for m in msgs[:-1] if isinstance(m, dict) and m.get("role") in ("user", "assistant")][-6:]:
+        text = _CODING.sub("", text_of(m.get("content")) or "").strip()
+        if text:
+            out.append(("User: " if m["role"] == "user" else "Assistant: ") + text[:1500])
+    return "\n".join(out)
 
 
 def question(user, chat, msgs, text_of):
@@ -78,18 +95,21 @@ def question(user, chat, msgs, text_of):
             if old:
                 old["model"] += 1
             return old
-        text = text_of(last.get("content")) or ""
+        whole = text_of(last.get("content")) or ""
+        text = _CODING.sub("", whole)
         n = sum(1 for m in msgs if isinstance(m, dict) and m.get("role") == "user")
         if old and text.startswith(SUMMARY_REQUEST):
             old["model"] += 1
+            old["summary"] = True
             return old
-        if old and old["depth"] == "deep" and n < old["n"]:     # shorter than before: summarized while the search goes on
-            old["n"], old["model"] = n, old["model"] + 1
+        if old and old["depth"] == "deep" and n < old["n"] and old.get("summary"):     # shorter after a summary: the search goes on
+            old["n"], old["model"], old["summary"] = n, old["model"] + 1, False
             return old
         if old:
             old["event"].set()
-        t = _turns[(user, chat)] = _new(text)
+        t = _turns[(user, chat)] = _new(text, text != whole)
         t["model"], t["n"] = 1, n
+        t["talk"] = _talk(msgs, text_of)
         if len(_turns) > 500:
             for k in sorted(_turns, key=lambda k: _turns[k]["start"])[:100]:
                 _turns.pop(k)
@@ -101,6 +121,19 @@ def answered(t):
     if t:
         with _lock:
             t["model"] -= 1
+
+
+def current(user, chat, t):
+    """The user hasn't asked something else in this chat since."""
+    return _turns.get((user, chat)) is t
+
+
+def give_back(t, tool):
+    """The call that before() let through isn't run: deepwork.py does the question, and counts by itself."""
+    with _lock:
+        t["pages" if tool in PAGES else "searches"] -= 1
+        t["running"] = max(0, t["running"] - 1)
+        t["run_start"] = 0
 
 
 def choose(user, chat, value, remember=False):
@@ -161,6 +194,34 @@ def _what(tool, params):
     return f"searching {where}: {q[:80]}"
 
 
+def _spent(t, tool):
+    """The text for the model when a quick search has no room for this call, else None."""
+    if t["depth"] != "quick":
+        return None
+    kind, limit = ("pages", QUICK_PAGES) if tool in PAGES else ("searches", QUICK_SEARCHES)
+    if tool in LONG_RUNS:
+        return "The user wants a quick search, so long research runs are off for this question. Use web_search."
+    if t[kind] >= limit or (t["searches"] and time.time() - t["start"] > QUICK_SECONDS):
+        return ("The quick search is finished; this wasn't run. Answer now from what you have. Say in one sentence how sure "
+                "you are, and that the user can ask for a deep search if they want it checked further.")
+    return None
+
+
+def spent(user, chat, tool):
+    """_spent for a call that hasn't come through before() yet."""
+    with _lock:
+        t = _turns.get((user, chat))
+        return _spent(t, tool) if t and (tool in SEARCHES or tool in LONG_RUNS or tool in PAGES) else None
+
+
+def paused(user, chat, seconds):
+    """Time in which a question to the user was open doesn't count for the quick search."""
+    with _lock:
+        t = _turns.get((user, chat))
+        if t and t["depth"]:
+            t["start"] += seconds
+
+
 def before(user, chat, tool, params, gone=lambda: False):
     """Called before a web tool runs. Returns (None, t) to go ahead, or (text for the model, t) instead of running it."""
     if tool not in SEARCHES and tool not in LONG_RUNS and tool not in PAGES or not chat:
@@ -170,7 +231,8 @@ def before(user, chat, tool, params, gone=lambda: False):
     if not t["depth"]:
         if tool in PAGES:          # opening a page the user gave, or looking at a picture: no search, so nothing to choose
             return None, None
-        said, usual = wording(t["text"]), default(user)
+        # with the coding mode Thorough, that word is about the code and not about the web
+        said, usual = wording(re.sub(r"\bthorough(?:ly)?\b", "", t["text"], flags=re.I) if t["coding"] else t["text"]), default(user)
         if said:
             _set(t, said, "wording")
         elif usual != "ask":
@@ -180,13 +242,9 @@ def before(user, chat, tool, params, gone=lambda: False):
     with _lock:
         if _turns.get((user, chat)) is not t:
             return "The user sent a new message; this search wasn't run.", None
-        if t["depth"] == "quick":
-            kind, limit = ("pages", QUICK_PAGES) if tool in PAGES else ("searches", QUICK_SEARCHES)
-            if tool in LONG_RUNS:
-                return "The user wants a quick search, so long research runs are off for this question. Use web_search.", t
-            if t[kind] >= limit or (t["searches"] and time.time() - t["start"] > QUICK_SECONDS):
-                return ("The quick search is finished; this wasn't run. Answer now from what you have. Say in one sentence how sure "
-                        "you are, and that the user can ask for a deep search if they want it checked further."), t
+        said = _spent(t, tool)
+        if said:
+            return said, t
         t["pages" if tool in PAGES else "searches"] += 1
         t["running"] += 1
         t["now"] = _what(tool, params)

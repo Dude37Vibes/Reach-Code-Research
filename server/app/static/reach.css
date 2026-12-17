@@ -3,8 +3,6 @@
 html, html.dark, html:not(.dark) {
   color-scheme: dark;
   --reach-glow: #0A84FF;
-  --reach-glow-soft: rgba(10, 132, 255, .18);
-  --reach-amber: #0A84FF;
   --surface-page: #0B0B0D;
   --surface-muted: #1C1C1E;
   --surface-emphasis: #2C2C2E;
@@ -74,7 +72,10 @@ textarea:focus-visible, input:focus-visible { box-shadow: 0 0 0 2px rgba(10, 132
 #reach-menu-list a { display: block; padding: 8px 12px; color: #F5F5F7; text-decoration: none; border-radius: 10px; }
 #reach-menu-list a:hover { background: #2C2C2E; }
 #reach-sync-status { padding: 6px 12px 2px; color: #98989D; font-size: 11px; }
-#reach-notice { position: fixed; top: 48px; right: 14px; z-index: 60; background: #1C1C1E; color: #F5F5F7; border: 1px solid rgba(255, 255, 255, .08); padding: 10px 14px; border-radius: 16px; font: 13px var(--reach-font); box-shadow: 0 12px 32px rgba(0, 0, 0, .5); }
+#reach-notice { position: fixed; top: 48px; right: 14px; z-index: 59; background: #1C1C1E; color: #F5F5F7; border: 1px solid rgba(255, 255, 255, .08); padding: 10px 14px; border-radius: 16px; font: 13px var(--reach-font); box-shadow: 0 12px 32px rgba(0, 0, 0, .5); }
+/* below the Reach menu, also when that is open, and no obstacle for clicks */
+#reach-unsaved { position: fixed; top: 48px; left: 0; right: 0; z-index: 58; pointer-events: none; padding: 8px 16px; background: #8E1F19; color: #fff; text-align: center; font: 13px var(--reach-font); }
+#reach-previous { background: #000; font-family: var(--reach-font); }
 #reach-notice button { margin-left: 8px; background: #0A84FF; color: #fff; border: 0; border-radius: 999px; padding: 4px 12px; cursor: pointer; }
 
 /* "waiting for the model" note while a message is queued */
@@ -142,9 +143,9 @@ a.reach-cite:hover { background: #409CFF; }
 .reach-notice .go { color: #0A84FF; font-weight: 600; cursor: pointer; }
 .reach-notice .x { background: none; border: 0; color: #98989D; font-size: 18px; cursor: pointer; padding: 0 2px; }
 /* memory waiting for the user's OK */
-.reach-mem .keep, .reach-mem .drop { border: 0; border-radius: 999px; padding: 5px 12px; cursor: pointer; font-size: 13px; }
+.reach-mem .keep, .reach-mem .drop, .reach-mark .drop { border: 0; border-radius: 999px; padding: 5px 12px; cursor: pointer; font-size: 13px; }
 .reach-mem .keep { background: #0A84FF; color: #fff; font-weight: 600; }
-.reach-mem .drop { background: #2C2C2E; color: #F5F5F7; border: 1px solid rgba(255, 255, 255, .08); }
+.reach-mem .drop, .reach-mark .drop { background: #2C2C2E; color: #F5F5F7; border: 1px solid rgba(255, 255, 255, .08); }
 
 /* ---------- the page self-test banner ---------- */
 #reach-selftest { position: fixed; top: 0; left: 0; right: 0; z-index: 10000; background: #FF453A; color: #fff; padding: 7px 14px; font-size: 13px; text-align: center; }
@@ -165,6 +166,7 @@ a.reach-cite:hover { background: #409CFF; }
 #reach-depth { position: fixed; left: 50%; bottom: 150px; transform: translateX(-50%); z-index: 59; box-sizing: border-box; width: min(92vw, 560px); padding: 12px 14px;
   font-size: 13px; line-height: 1.45; color: #D1D1D6; background: #1C1C1E; border: 1px solid #3A3A3C; border-radius: 12px; box-shadow: 0 8px 28px #0008; }
 /* the question comes first: cards of the Reach App wait behind it instead of covering its buttons */
+body:has(#rc-elsewhere) #reach-depth { bottom: 210px; }      /* the note about another chat stands below it */
 body:has(#reach-depth[data-kind="ask"]) #rc-info { display: none !important; }
 #reach-depth .row { display: flex; gap: 8px; margin: 10px 0; }
 #reach-depth button { flex: 1; padding: 8px 10px; font: inherit; text-align: left; color: #F5F5F7; background: #2C2C2E; border: 1px solid #48484A; border-radius: 9px; cursor: pointer; }
@@ -172,4 +174,13 @@ body:has(#reach-depth[data-kind="ask"]) #rc-info { display: none !important; }
 #reach-depth small { display: block; color: #AEAEB2; }
 #reach-depth .now { color: #F5F5F7; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #reach-depth .why { margin-top: 2px; font-size: 12px; color: #AEAEB2; }
+/* the plan of a deep search, with ticks */
+#reach-depth .plan { list-style: none; margin: 0 0 10px; padding: 0; max-height: 32vh; overflow-y: auto; }
+#reach-depth .plan li { position: relative; margin: 3px 0; padding-left: 20px; color: #AEAEB2; overflow: visible; white-space: normal; }
+#reach-depth .plan li::before { content: "\25CB"; position: absolute; left: 2px; }
+#reach-depth .plan li.done::before { content: "\2713"; color: #30D158; }
+#reach-depth .plan li.now { color: #F5F5F7; }
+#reach-depth .plan li.now::before { content: "\25B8"; color: #0A84FF; }
+#reach-depth button.stop { display: block; margin-top: 8px; padding: 5px 10px; }
+#reach-depth button.stop[hidden] { display: none; }
 :is(#reach-proj-dlg, .reach-dlg) button.del { color: #FF6961; }

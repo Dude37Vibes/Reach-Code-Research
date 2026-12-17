@@ -49,7 +49,8 @@ def collection():
 
 
 # A name, team or zone kind used again in a later step replaces what had it; within one step the things add up, so a loop
-# can make many. What is replaced is only set aside until the step ends well: a failed step changes nothing.
+# can make many. What is replaced is only set aside until the step ends well: after a failed step it is put
+# back and the new objects are removed. What a step changed on other objects through bpy itself stays changed.
 STEP = {"old": set(), "aside": []}
 
 
@@ -80,16 +81,19 @@ def begin_step():
 
 
 def end_step(good):
-    if not good:
-        for ob in [o for o in collection().all_objects if o.session_uid not in STEP["old"]]:
-            bpy.data.objects.remove(ob, do_unlink=True)
-    for ob, name in STEP["aside"]:
-        if good:
-            bpy.data.objects.remove(ob, do_unlink=True)
-        else:
-            collection().objects.link(ob)
-            ob.name = name
+    old, aside = STEP["old"], STEP["aside"]
     STEP.update(old=set(), aside=[])
+    if not good:
+        for ob in [o for o in collection().all_objects if o.session_uid not in old]:
+            with contextlib.suppress(ReferenceError, RuntimeError):
+                bpy.data.objects.remove(ob, do_unlink=True)
+    for ob, name in aside:
+        with contextlib.suppress(ReferenceError, RuntimeError):     # the step may have deleted it itself
+            if good:
+                bpy.data.objects.remove(ob, do_unlink=True)
+            else:
+                collection().objects.link(ob)
+                ob.name = name
 
 
 def material(name="concrete", vmat=None, color=None):
@@ -517,15 +521,20 @@ def op_run(a):
     with contextlib.redirect_stdout(out):
         try:
             exec(compile(a["code"], "<step>", "exec"), env)   # the app asked the user, or the user's mode allows it
-        except Exception:   # noqa: BLE001 - the model reads it and tries again
-            error = "".join(traceback.format_exception(*sys.exc_info())[2:])[-3000:] or str(sys.exc_info()[1])
-    end_step(error is None)
+        except (Exception, SystemExit, KeyboardInterrupt):   # noqa: BLE001 - the model reads it and tries again
+            error = "".join(traceback.format_exception(*sys.exc_info())[2:])[-3000:] or repr(sys.exc_info()[1])
+        finally:
+            end_step(error is None)
     bpy.context.view_layer.update()
-    win, area, region = view3d()
-    with bpy.context.temp_override(window=win, area=area, region=region):
-        bpy.ops.ed.undo_push(message="Reach: " + (a.get("title") or "step")[:50])
-    area.tag_redraw()
-    return {"output": out.getvalue()[-6000:], "error": error, **op_status(a)}
+    note = ""
+    try:
+        win, area, region = view3d()
+        with bpy.context.temp_override(window=win, area=area, region=region):
+            bpy.ops.ed.undo_push(message="Reach: " + (a.get("title") or "step")[:50])
+        area.tag_redraw()
+    except Exception as e:   # noqa: BLE001 - the step itself is done, or failed and says so
+        note = "" if error else f"\n(The step is done, but Blender's own Undo has no entry for it: {e})"
+    return {"output": out.getvalue()[-6000:] + note, "error": error, **op_status(a)}
 
 
 def op_view(a):
@@ -580,6 +589,10 @@ def op_export(a):
     if a.get("blend"):
         bpy.ops.wm.save_as_mainfile(filepath=a["blend"], copy=True, check_existing=False)
         saved = a["blend"]
+    left = [o.name for o in collection().all_objects if o.type != "MESH" and not kind_of(o)]
+    if left:
+        warn.append("not in the map, because only blocks (meshes) and CS2 entities can be exported: " + ", ".join(left[:20])
+                    + (f" and {len(left) - 20} more" if len(left) > 20 else "") + ". Convert them to meshes first if they belong in it")
     return {"blocks": blocks, "entities": len(ents), "warnings": warn + placing() + w.notes, "blend": saved}
 
 
@@ -594,9 +607,10 @@ def pump():
     except queue.Empty:
         return .1
     if not done.is_set():   # the app gave up waiting: don't do it late
+        box_["started"] = True
         try:
             box_.update(ok=True, result=OPS[op](args))
-        except Exception as e:   # noqa: BLE001
+        except (Exception, SystemExit, KeyboardInterrupt) as e:   # noqa: BLE001
             box_.update(ok=False, error=f"{type(e).__name__}: {e}")
             traceback.print_exc()
         done.set()
@@ -623,7 +637,8 @@ def serve(conn):
                 JOBS.put((q["op"], q.get("args") or {}, answer, done))
                 if not done.wait(float(q.get("wait") or 60)):
                     done.set()
-                    answer = {"ok": False, "error": "Blender is still busy (a long step, or a menu or dialog is open in it)"}
+                    answer = {"ok": False, "error": "this takes long and is still going on in Blender. It may still finish: check the map's status before repeating the step"
+                              if answer.get("started") else "Blender is still busy (a long step, or a menu or dialog is open in it). This was not started"}
             conn.settimeout(60)
             conn.sendall(json.dumps(answer).encode() + b"\n")
         except (OSError, ValueError):

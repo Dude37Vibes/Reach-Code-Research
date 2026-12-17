@@ -39,6 +39,7 @@
   #rc-bar.mini .rc-more{display:inline-block}
   #rc-bar.mini.open{flex-direction:column;align-items:stretch;border-radius:12px;padding:6px;height:auto!important}
   #rc-bar.mini.open>*{display:block}
+  #rc-bar [hidden]{display:none!important}
 
   #rc-bar button,#rc-bar select{font:inherit;color:inherit;background:transparent;border:1px solid transparent;border-radius:999px;padding:2px 9px;cursor:pointer;line-height:1.3}
   #rc-bar button:hover,#rc-bar select:hover{border-color:var(--border,#3a3a44)}
@@ -55,6 +56,7 @@
   #rc-pop .rc-turn{margin:10px 0 4px;display:flex;justify-content:space-between;align-items:center;opacity:.85}
   #rc-pop .rc-ch{display:flex;justify-content:space-between;gap:8px;align-items:center;padding:4px 0;border-top:1px solid #ffffff12}
   #rc-pop .rc-ch .p{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Consolas,monospace;font-size:12px}
+  #rc-pop .rc-said{position:sticky;bottom:0;margin:8px 0 0;padding:6px 0;background:var(--background,#18181b);overflow-wrap:anywhere}
   #rc-pop .rc-ch.undone .p{text-decoration:line-through;opacity:.5}
   #rc-pop button{font:inherit;color:inherit;background:#ffffff14;border:0;border-radius:7px;padding:3px 9px;cursor:pointer}
   #rc-pop .rc-todo{padding:3px 0}
@@ -81,6 +83,11 @@
   .rc-agent{background:var(--background,#18181b);border:1px solid #7aa2ff66;border-radius:12px;padding:6px 12px;font-size:13px;box-shadow:0 6px 20px #0007}
   .rc-agent summary{cursor:pointer;list-style:none}
   .rc-agent summary::-webkit-details-marker{display:none}
+  #rc-thorough{display:flex;justify-content:space-between;align-items:center;gap:10px;background:var(--background,#18181b);border:1px solid #7aa2ff66;border-radius:12px;padding:6px 12px;font-size:13px;box-shadow:0 6px 20px #0007}
+  #rc-thorough button{font:inherit;border:0;border-radius:8px;padding:3px 10px;cursor:pointer;background:#ffffff1a;color:#ff8a80}
+  .rc-card details{margin:4px 0}
+  .rc-card summary{cursor:pointer;font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-all}
+  .rc-card.whole{max-height:70vh;overflow:auto}
   .rc-agent pre{margin:6px 0 2px;max-height:220px;overflow:auto;background:#0c0c0e;border-radius:8px;padding:6px 9px;font:12px/1.45 ui-monospace,Consolas,monospace;white-space:pre-wrap}
   `;
   (document.head || document.documentElement).appendChild(css);
@@ -111,16 +118,18 @@
   bar.innerHTML = `<button class="rc-tag" data-a="app" title="Reach App ${esc(RC.version)}: tools on this PC. Click for its updates.">Reach App</button>
     <button class="rc-folder" data-a="folder" title="The project folder for this chat"></button>
     <select data-a="mode" title=""></select>
+    <select data-a="effort" hidden title="Thorough: for the next message only. Reach makes several separate attempts in copies of the project, checks and compares them, and shows you one change. This can take long."><option value="normal">Normal</option><option value="thorough">Thorough</option></select>
     <button data-a="changes" title="Files changed in this chat"><span class="ic c">✎</span><span class="lbl">Changes</span><span class="rc-count">0</span></button>
     <button data-a="tasks" title="The task list"><span class="ic c">☑</span><span class="lbl">Tasks</span><span class="rc-count">0</span></button>
     <button class="rc-more" data-a="more" title="Reach App: project folder, mode, changes, tasks">Code ▾</button>
     <button class="rc-stop" data-a="stop" title="Stop the reply and any command running on this PC">Stop</button>`;
   const sel = bar.querySelector('select');
   for (const k of Object.keys(MODE_NAMES)) { const o = document.createElement('option'); o.value = k; o.textContent = MODE_NAMES[k]; o.title = MODE_HELP[k]; sel.appendChild(o); }
+  const effort = bar.querySelector('[data-a=effort]');
   const dock = document.createElement('div'); dock.id = 'rc-dock';
   const pop = document.createElement('div'); pop.id = 'rc-pop'; pop.hidden = true;
   // info cards (/help and messages) sit in the conversation area just above the message box, like a reply; the dock
-  // keeps approval cards and helper rows only (reviewer, 2026-12-14)
+  // keeps approval cards and helper rows only
   const infoHost = document.createElement('div'); infoHost.id = 'rc-info'; infoHost.hidden = true;
   // this file runs from the page's head, before there is a body
   const attach = () => { for (const el of [bar, dock, pop, infoHost]) if (!el.isConnected) document.body.appendChild(el); };
@@ -133,9 +142,10 @@
     else if (what === 'stop') stopAll();
     else if (what === 'app') appUpdates();
     else if (what === 'more') { miniOpen = !miniOpen; place(); }
-    else if (what === 'changes' || what === 'tasks') { open = open === what ? null : what; renderPop(); }
+    else if (what === 'changes' || what === 'tasks') { open = open === what ? null : what; said = null; renderPop(); }
   });
   sel.addEventListener('change', async () => { state = await call('/rc/mode', { chat: chatId(), mode: sel.value }); render(); });
+  effort.addEventListener('change', () => { thoroughFor = effort.value === 'thorough' ? chatId() : null; });
 
   // the Reach App's own updates (it checks this project's GitHub releases; the server's updates are on the account page)
   // optional add-ons of this version: offered once in a card; a "no" lasts until the next version; later from the Reach App button
@@ -165,18 +175,20 @@
   async function appUpdates(body) {
     const u = await call('/rc/update', body || {});
     const extra = await addons();
-    const said = { '': 'up to date', available: `version ${u.offered} is available (this copy isn't installed, so update it by hand)`,
+    const said = { '': 'up to date', available: `version ${u.offered} is available ` + (u.mode === 'off' ? '(choose “yes” or “ask me first” to install it)' : "(this copy isn't installed, so update it by hand)"),
       downloading: `downloading version ${u.offered}`, ready: `version ${u.offered} is ready` + (u.mode === 'ask' ? '' : ' and installs when nothing is running'),
       installing: `installing version ${u.offered}`, failed: 'the last check failed: ' + (u.error || '') }[u.state || ''] || u.state;
     pop.hidden = false; open = 'app';
     pop.innerHTML = `<h4>Reach App ${esc(u.version)}</h4><p>Updates: ${esc(said)}</p>
       <label>Update automatically <select data-u="mode"><option value="auto">yes</option><option value="ask">ask me first</option><option value="off">off</option></select></label>
-      <p><button data-u="check">Check now</button> ${u.state === 'ready' && u.mode === 'ask' ? '<button data-u="install">Install now</button>' : ''} <button data-u="close">Close</button></p>` + (extra.length ? '<h4>Add-ons</h4>' : '') + extra.map((a) => `<div class="rc-addon"><b>${esc(a.name)}</b>: ${
+      <p><button data-u="check">Check now</button> ${u.state === 'ready' && u.mode === 'ask' ? '<button data-u="install">Install now</button>' : ''} <button data-u="close">Close</button></p>` + (!state || !state.thorough ? '' : `<h4>Thorough</h4><p><label><input type="checkbox" data-t="on"${state.thorough.on ? ' checked' : ''}> Offer Thorough for coding</label>
+      <label>Time limit <select data-t="minutes">${[...new Set([15, 30, 45, 60, 90, 120, state.thorough.minutes])].sort((a, z) => a - z).map((m) => `<option value="${m}"${m === state.thorough.minutes ? ' selected' : ''}>${m} minutes</option>`).join('')}</select></label></p>`) + (extra.length ? '<h4>Add-ons</h4>' : '') + extra.map((a) => `<div class="rc-addon"><b>${esc(a.name)}</b>: ${
         a.working ? 'installing…' : a.installed ? (a.active ? 'installed' : 'installed; quit Reach App (right-click its icon by the clock) and open it again to use it') : 'not installed'}
       ${a.description ? `<p>${esc(a.description)}</p><p>Needs: ${esc(a.needs)}</p>` : ''}${a.error ? `<p>Failed: ${esc(a.error)}</p>` : ''}${needs(a)}
       ${a.working ? '' : (!a.installed || a.update ? `<button data-x="install" data-id="${esc(a.id)}">${a.installed ? 'Update' : 'Install'} (${kb(a.size)})</button> ` : '') + (a.installed ? `<button data-x="remove" data-id="${esc(a.id)}">Remove</button>` : '')}</div>`).join('');
     pop.querySelectorAll('button[data-x]').forEach((b) => b.onclick = async () => { if (b.dataset.x !== 'look') await addons({ id: b.dataset.id, do: b.dataset.x }); appUpdates(); });
     if (extra.some((a) => a.working)) setTimeout(() => { if (open === 'app') appUpdates(); }, 2000);
+    pop.querySelectorAll('[data-t]').forEach((x) => { x.onchange = async () => { state = await call('/rc/thorough', { chat: chatId(), [x.dataset.t]: x.dataset.t === 'on' ? x.checked : +x.value }); render(); }; });
     pop.querySelector('select').value = u.mode;
     pop.querySelector('select').onchange = (e) => appUpdates({ mode: e.target.value });
     pop.querySelectorAll('button[data-u]').forEach((b) => b.onclick = () => {
@@ -185,7 +197,7 @@
   }
 
   function stopAll() {
-    call('/rc/stop', {}).catch(() => {});
+    call('/rc/stop', { chat: chatId() }).catch(() => {});
     // the page's own stop button ends the reply
     const b = [...document.querySelectorAll('button')].filter((x) => !x.closest('#rc-bar')).find((x) => /^(stop|stop generating)$/i.test((x.getAttribute('aria-label') || x.title || x.textContent || '').trim()));
     if (b) b.click();
@@ -193,23 +205,57 @@
   // the page's own Stop also stops commands on this PC
   document.addEventListener('click', (e) => {
     const b = e.target.closest && e.target.closest('button');
-    if (b && !b.closest('#rc-bar') && /^(stop|stop generating)$/i.test((b.getAttribute('aria-label') || b.title || '').trim())) call('/rc/stop', {}).catch(() => {});
+    // beside the message box it has only its text for a name
+    if (b && !b.closest('#rc-bar') && /^(stop|stop generating)$/i.test((b.getAttribute('aria-label') || b.title || (b.closest('form') ? b.textContent : '') || '').trim())) call('/rc/stop', { chat: chatId() }).catch(() => {});
   }, true);
 
   // ---------- a new message from the user starts a new step (Rewind goes back to before a message)
   const inBox = (t) => t && t.closest && (t.closest('.cm-content') || t instanceof HTMLTextAreaElement);
-  const newTurn = () => { call('/rc/context', { chat: chatId(), newTurn: true }).then((s) => { state = s; render(); }).catch(() => {}); };
+  const newTurn = () => { const extra = asked || {}; asked = null; call('/rc/context', { chat: chatId(), newTurn: true, ...extra }).then((s) => { state = s; render(); }).catch(() => {}); };
   window.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' || e.shiftKey || e.isComposing || !inBox(e.target)) return;
     if (passing || !v21()) { newTurn(); return; }
     const el = e.target.closest('.cm-content') || e.target, text = getText(el).trim();
     const cmd = slashCommand(text), mentions = cmd ? [] : mentionNames(text);
-    if (!cmd && !mentions.length) { newTurn(); return; }
+    const deep = el === mainBox() && (!cmd || !!cmd.custom) && wantsThorough(text);
+    if (!cmd && !mentions.length && !deep) { newTurn(); return; }
     e.preventDefault(); e.stopImmediatePropagation();
+    thoroughNow = deep;
     (cmd ? runCommand(cmd, el) : sendWithMentions(el, text)).catch((err) => info('Reach App', '<p>' + esc(err.message || err) + '</p>'));
   }, true);
 
-  // ---------- 2.1: slash commands (/help, /clear, /init, /review, the user's own) and @file mentions
+  // ---------- Thorough: chosen in the bar for one message, or by the word in a coding request. The app gets the message itself with
+  // the new turn, and starts with the model's first tool call in that turn; the added line asks the model to make one at once.
+  // depth.py knows the line by its first and last words and leaves it out of the question.
+  let thoroughFor = null, thoroughNow = false, asked = null;
+  const THOROUGH_LINE = '\n\n[Thorough is on for this message. Before anything else, call the tool task once, with the description "Thorough" and, as its prompt, ' +
+    'everything from this chat that matters for the request and isn’t in it. Reach then makes and checks several attempts itself and returns a report: follow what the report says.]';
+  const WORK = /\b(fix|add|implement|change|write|create|build|refactor|rename|remove|rewrite|make|update|improve|port|convert|debug|repair|solve|optimi[sz]e|clean|replace|support|finish)\b/i;
+  const NOT_WORK = /\b(research|search the web|look up|explain|describe|summari[sz]e|review)\b|\b(not|no need|don.?t|without|less)\b[^.\n]{0,20}\bthorough/i;
+  const canThorough = () => !!(state && state.thorough && state.thorough.on && state.project);
+  function wantsThorough(text) {
+    if (!canThorough() || !text) return false;
+    return thoroughFor === chatId() || (state.mode !== 'plan' && /\bthorough(ly)?\b/i.test(text) && WORK.test(text) && !NOT_WORK.test(text));
+  }
+  // the box a new message is written in: the lowest one on the page
+  const mainBox = () => [...document.querySelectorAll('.cm-content, textarea')].filter((x) => !x.closest('#rc-bar, #rc-dock, #rc-pop, #rc-info') && x.getClientRects().length)
+    .sort((a, z) => z.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)[0];
+  function renderThorough() {
+    effort.hidden = !canThorough();
+    if (document.activeElement !== effort) effort.value = thoroughFor === chatId() ? 'thorough' : 'normal';
+    const t = state.thorough || {};
+    let el = document.getElementById('rc-thorough');
+    if (!t.running) { if (el) el.remove(); return; }
+    if (!el) {
+      el = document.createElement('div'); el.id = 'rc-thorough'; el.setAttribute('role', 'status');
+      el.innerHTML = '<span></span><button title="Stop the attempts. Your project stays as it is.">Stop</button>';
+      el.querySelector('button').onclick = stopAll;
+      dock.prepend(el);
+    }
+    el.querySelector('span').textContent = `Thorough: ${t.stage}, ${Math.floor(t.seconds / 60)} min (limit ${Math.round(t.limit / 60)} min)`;
+  }
+
+  // ---------- slash commands (/help, /clear, /init, /review, the user's own) and @file mentions
   // The page has its own commands too (/compact, /model, /system-message): those go to the page untouched.
   const v21 = () => !!(state && state.agents);                      // the app is 2.1 or later
   let passing = false, custom = [], customAt = 0;
@@ -247,13 +293,14 @@
   }
   const sendButton = () => [...document.querySelectorAll('button[type=submit], button[aria-label*="Send" i]')].find((b) => !b.closest('#rc-bar, #rc-dock, #rc-pop') && !b.disabled);
   async function send(el, text) {
+    if (thoroughNow) { asked = { thorough: true, text }; text += THOROUGH_LINE; thoroughNow = false; thoroughFor = null; }
     setText(el, text);
     await new Promise((r) => setTimeout(r, 80));
     passing = true;
     try {
       const b = sendButton();
       if (b) b.click();                                              // the click listener below counts the new message
-      else { newTurn(); el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true })); }
+      else { el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true })); }
     } finally { setTimeout(() => { passing = false; }, 300); }
   }
   async function withMentions(text) {
@@ -341,7 +388,15 @@
   }
   document.addEventListener('click', (e) => {
     const b = e.target.closest && e.target.closest('button[type=submit], button[aria-label*="Send" i]');
-    if (b && !b.closest('#rc-bar, #rc-dock, #rc-pop')) newTurn();
+    if (!b || b.closest('#rc-bar, #rc-dock, #rc-pop')) return;
+    const el = passing || !canThorough() ? null : mainBox(), text = el ? getText(el).trim() : '';
+    if (text && text[0] !== '/' && b === sendButton() && !/stop/i.test(b.getAttribute('aria-label') || b.title || '') && wantsThorough(text)) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      thoroughNow = true;
+      sendWithMentions(el, text).catch((err) => info('Reach App', '<p>' + esc(err.message || err) + '</p>'));
+      return;
+    }
+    newTurn();
   }, true);
 
   function render() {
@@ -357,6 +412,7 @@
     bar.querySelector('[data-a=tasks] .rc-count').textContent = state.todos.filter((t) => t && t.status !== 'completed').length;
     renderCards();
     if (v21()) { renderAgents(); loadCommands(); }
+    renderThorough();
     if (!pop.hidden || open) renderPop();
     place();
   }
@@ -366,32 +422,27 @@
   let miniOpen = false;
   function place() {
     if (bar.hidden || !bar.isConnected) return;
-    const menu = document.getElementById('reach-menu'), tabs = null;
+    const menu = document.getElementById('reach-menu');
     const mr = menu && menu.offsetWidth ? menu.getBoundingClientRect() : null;
-    const tr = tabs && tabs.offsetWidth ? tabs.getBoundingClientRect() : null;
-    bar.style.top = (tr ? tr.top : 8) + 'px';
-    bar.style.height = (tr ? tr.height : 34) + 'px';
+    bar.style.top = '8px';
+    bar.style.height = '34px';
     const end = mr ? mr.left - 8 : innerWidth - 16;
-    // first choice: right of the tabs, left of the account menu; then the empty space left of the tabs
-    const slots = [{ right: innerWidth - end, room: end - (tr ? tr.right + 8 : 64) }];
-    if (tr) slots.push({ right: innerWidth - tr.left + 8, room: tr.left - 8 - 64 });
-    for (const s of slots)
-      for (const cls of ['', 'compact', 'mini']) {
-        bar.classList.remove('compact', 'mini', 'open');
-        if (cls) bar.classList.add(cls);
-        bar.style.right = s.right + 'px';
-        if (bar.offsetWidth <= s.room) {
-          if (cls === 'mini') bar.classList.toggle('open', miniOpen); else miniOpen = false;
-          return;
-        }
+    // left of the account menu
+    bar.style.right = innerWidth - end + 'px';
+    for (const cls of ['', 'compact', 'mini']) {
+      bar.classList.remove('compact', 'mini', 'open');
+      if (cls) bar.classList.add(cls);
+      if (bar.offsetWidth <= end - 64) {
+        if (cls === 'mini') bar.classList.toggle('open', miniOpen); else miniOpen = false;
+        return;
       }
+    }
     bar.classList.remove('compact'); bar.classList.add('mini'); bar.classList.toggle('open', miniOpen);
-    bar.style.right = slots[slots.length - 1].right + 'px';
   }
   addEventListener('resize', place);
   setInterval(place, 1000);
 
-  // ---------- 2.1: helper agents of this message, one collapsible row each (open to see each step)
+  // ---------- helper agents of this message, one collapsible row each (open to see each step)
   const agentOpen = new Set();
   function renderAgents() {
     const list = (state.agents || []).filter((a) => a.turn === state.turn || a.status === 'running');
@@ -432,14 +483,27 @@
       shown.add(p.id);
       const s = p.show || {}, card = document.createElement('div');
       card.className = 'rc-card'; card.dataset.id = p.id;
-      let body = '';
+      let body = '', buttons = '';
       if (s.kind === 'command') body = `<div class="t">Run this command on this PC?</div>${s.description ? `<p class="why">${esc(s.description)}</p>` : ''}<pre>${esc(s.command)}</pre><p class="why">in ${esc(s.cwd)}</p>`;
       else if (s.kind === 'diff') body = `<div class="t">${s.created ? 'Create' : 'Change'} ${esc(s.path)}?</div>${diffHtml(s.old, s.new)}`;
       else if (s.kind === 'edits') body = `<div class="t">Make ${(s.edits || []).length} change(s) in ${esc(s.path)}?</div>` + (s.edits || []).map((x) => diffHtml(x.old_text, x.new_text)).join('');
       else if (s.kind === 'hook') body = `<div class="t">Allow this hook to run?</div><p class="why">${s.event === 'PreToolUse' ? 'Before' : 'After'} each ${esc(s.matcher === '*' ? 'tool' : s.matcher)} call, from ${esc(s.source)}:</p><pre>${esc(s.command)}</pre><p class="why">It runs in ${esc(s.cwd || 'the project folder')} as PowerShell, from now on. You’re asked once for each new or changed hook; to stop it, take it out of the settings file.</p>`;
-      else body = `<div class="t">Use ${esc(s.tool)}?</div><pre>${esc(JSON.stringify(s.args, null, 2))}</pre>`;
+      else if (s.kind === 'thorough') {
+        body = `<div class="t">Start Thorough?</div><p class="why">Reach makes up to 4 separate attempts in temporary copies of your project (${s.files} files, ${s.mb} MB), compares them and shows you one change at the end. Until you say yes to that, your project stays as it is. At most ${s.minutes} minutes. Other chats answer more slowly while this runs, because the model does one thing at a time.</p>` +
+          (s.command ? `<p class="why">To check them, this command runs up to ${s.times} times in the copies, and once in your project after you take the change:</p><pre>${esc(s.command)}${s.means ? '\n\n' + esc(s.means) : ''}</pre><p class="why">The copies protect your project’s files, not this PC: a test script can reach anything you can.</p>`
+            : `<p class="why">Nothing will be run${s.blocked ? ' (' + esc(s.blocked) + ')' : ', because no test or build command was found in the project'}. The attempts are compared by reading only.</p>`) +
+          (s.links ? `<p class="why">${s.links} link(s) in the project are not followed, so they are missing in the copies.</p>` : '');
+        buttons = `<button class="yes" data-d="allow">Start</button>${s.command ? '<button data-d="deny">Start, but run no commands</button>' : ''}<button class="no" data-d="normal">Work normally</button>`;
+      } else if (s.kind === 'changes') {
+        card.classList.add('whole');
+        const line = (l) => `<span class="${l[0] === '-' ? 'del' : l[0] === '+' ? 'add' : 'ctx'}">${esc(l)}</span>`;
+        body = `<div class="t">Put this change into your project?</div><p class="why">${esc(s.cwd)}</p><pre>${esc(s.facts)}</pre>` +
+          (s.files || []).map((f) => `<details${s.files.length <= 5 ? ' open' : ''}><summary>${esc(f.what)}: ${esc(f.path)}</summary><pre>${f.diff.split('\n').map(line).join('')}</pre></details>`).join('') +
+          `<p class="why">The full files are in ${esc(s.folder)}. Undo and Rewind work afterwards.</p>`;
+        buttons = '<button class="yes" data-d="allow">Use this change</button><button class="no" data-d="deny">Don’t use it</button>';
+      } else body = `<div class="t">Use ${esc(s.tool)}?</div><pre>${esc(JSON.stringify(s.args, null, 2))}</pre>`;
       if (s.reason) body += `<p class="why">${esc(s.reason)}</p>`;
-      body += `<div class="btns"><button class="yes" data-d="allow">Allow</button>${p.canAlways ? '<button data-d="always" title="Only offered for commands that read and change nothing">Always allow this command in this chat</button>' : ''}<button class="no" data-d="deny">Don’t allow</button></div>`;
+      body += buttons ? `<div class="btns">${buttons}</div>` : `<div class="btns"><button class="yes" data-d="allow">Allow</button>${p.canAlways ? '<button data-d="always" title="Only offered for commands that read and change nothing">Always allow this command in this chat</button>' : ''}<button class="no" data-d="deny">Don’t allow</button></div>`;
       card.innerHTML = body;
       card.addEventListener('click', async (e) => {
         const b = e.target.closest('[data-d]'); if (!b) return;
@@ -452,27 +516,42 @@
   }
 
   // ---------- changes (Undo, Rewind) and tasks
+  // drawn again only when something in it changed: a click on a button that is replaced meanwhile would be lost
+  let drawn = null;
+  function draw(html) {
+    if (drawn && drawn.html === html && drawn.first === pop.firstChild && drawn.first) return;
+    pop.innerHTML = html;
+    drawn = { html, first: pop.firstChild };
+  }
   function renderPop() {
     if (open === 'app') return;   // the updates panel draws itself
     if (!open || !state) { pop.hidden = true; return; }
     pop.hidden = false;
     if (open === 'tasks') {
       const t = state.todos || [];
-      pop.innerHTML = '<h4>Task list</h4>' + (t.length ? t.map((x) => `<div class="rc-todo">${x.status === 'completed' ? '✅' : x.status === 'in_progress' ? '▶️' : '⬜'} ${esc(x.content || x.text || x)}</div>`).join('') : '<p>No task list in this chat yet.</p>');
+      draw('<h4>Task list</h4>' + (t.length ? t.map((x) => `<div class="rc-todo">${x.status === 'completed' ? '✅' : x.status === 'in_progress' ? '▶️' : '⬜'} ${esc(x.content || x.text || x)}</div>`).join('') : '<p>No task list in this chat yet.</p>'));
       return;
     }
     const byTurn = {};
     for (const c of state.changes) (byTurn[c.turn] = byTurn[c.turn] || []).push(c);
     const turns = Object.keys(byTurn).map(Number).sort((a, b) => b - a);
-    pop.innerHTML = '<h4>Files changed in this chat</h4>' + (turns.length ? turns.map((t) =>
+    const told = said && said.chat === chatId() ? `<p class="rc-said">${esc(said.text).replace(/\n/g, '<br>')}</p>` : '';
+    draw('<h4>Files changed in this chat</h4>' + (turns.length ? turns.map((t) =>
       `<div class="rc-turn"><span>After message ${t}</span><button data-rw="${t}" title="Put back every file changed from this message on">Rewind to before message ${t}</button></div>` +
       byTurn[t].map((c) => `<div class="rc-ch ${c.undone ? 'undone' : ''}"><span class="p" title="${esc(c.path)}">${c.created ? '+ ' : ''}${esc(c.path)} <small>${esc(c.time)}</small></span>${c.undone ? '<small>undone</small>' : `<button data-undo="${esc(c.id)}">Undo</button>`}</div>`).join('')
-    ).join('') : '<p>No files changed yet.</p>');
+    ).join('') : '<p>No files changed yet.</p>') + told);
+  }
+  let said = null;      // the answer to the last Undo or Rewind, with where the user's own version of a file is kept
+  async function putBack(path, body) {
+    const chat = chatId();
+    try { const x = await call(path, { chat, ...body }); said = { chat, text: x.message || x.error || '' }; if (x.state && chat === chatId()) state = x.state; }
+    catch (e) { said = { chat, text: 'That did not work: ' + e.message }; }
+    render();
   }
   pop.addEventListener('click', async (e) => {
     const u = e.target.closest('[data-undo]'), r = e.target.closest('[data-rw]');
-    if (u) { const x = await call('/rc/undo', { chat: chatId(), id: u.dataset.undo }); state = x.state; render(); }
-    if (r && confirm('Put every file changed from message ' + r.dataset.rw + ' on back as it was before?')) { const x = await call('/rc/rewind', { chat: chatId(), turn: +r.dataset.rw }); state = x.state; render(); }
+    if (u) await putBack('/rc/undo', { id: u.dataset.undo });
+    if (r && confirm('Put every file changed from message ' + r.dataset.rw + ' on back as it was before?')) await putBack('/rc/rewind', { turn: +r.dataset.rw });
   });
 
   // ---------- keep in step with the app

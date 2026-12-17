@@ -16,8 +16,8 @@ namespace ReachCode
         static HashSet<string> Any(string words) { return new HashSet<string>(words.Split(' '), StringComparer.OrdinalIgnoreCase); }
 
         // As the whole command, letter for letter: "python -v" runs something, "python -V" doesn't. Not dotnet: its version
-        // question starts the SDK that the project's global.json names.
-        static readonly HashSet<string> Whole = new HashSet<string> { "python -V", "python --version", "node -v", "node --version", "npm -v", "npm --version",
+        // question starts the SDK that the project's global.json names. Not npm: it reads the project's settings before it answers.
+        static readonly HashSet<string> Whole = new HashSet<string> { "python -V", "python --version", "node -v", "node --version",
             "git --version", "whoami", "hostname", "pwd", "Get-Location", "Get-Date", "git remote", "git remote -v", "git branch" };
 
         // PowerShell commands that read files, with the parameters that only choose what is read or shown.
@@ -126,7 +126,7 @@ namespace ReachCode
         [DllImport("kernel32.dll")] static extern bool FindClose(IntPtr h);
 
         /// <summary>A junction or symbolic link. Folders that a cloud drive manages carry the same attribute, but not this kind of tag.</summary>
-        static bool IsLink(DirectoryInfo d)
+        internal static bool IsLink(DirectoryInfo d)
         {
             if (d.Parent == null || (d.Attributes & FileAttributes.ReparsePoint) == 0) return false;
             FindData f;

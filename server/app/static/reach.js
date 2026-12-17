@@ -11,7 +11,9 @@
   const tab = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
   const api = async (path, opts = {}) => {
-    const r = await fetch('/reach/api/' + path, { credentials: 'same-origin', ...opts, headers: { ...HDR, ...(opts.headers || {}) } });
+    const as = user ? { 'X-Reach-User': encodeURIComponent(user) } : {};      // this page's account: refused when someone else has signed in since
+    const r = await fetch('/reach/api/' + path, { credentials: 'same-origin', ...opts, headers: { ...HDR, ...as, ...(opts.headers || {}) } })
+      .catch((e) => { throw Object.assign(new Error('Reach can’t be reached (' + e.message + ')'), { away: true }); });
     if (r.status === 401) { location.href = '/reach/login'; throw new Error('signed out'); }
     if (r.status === 409) return { conflict: true, ...(await r.json()) };
     if (!r.ok) throw new Error(path + ' ' + r.status);
@@ -30,6 +32,40 @@
     if (signal && id) runs.set(signal, id);
     return id;
   };
+  // Is a reply being written in this chat? It is while one of its requests runs (to the model, to a tool of the server or of
+  // the Reach App) and for 10 seconds after the last one, because the next step may follow. Every tab notes its own chats, for
+  // the other tabs: until when, renewed every 30 seconds. 150 seconds, because a hidden tab gets its timers only once a minute.
+  const REPLY = 'reach.replying.', REPLY_MS = 150000;
+  const replies = new Map();         // chat -> { open: requests running now, timer }
+  const noteReply = (chat, ms) => { try { localStorage.setItem(REPLY + chat + '.' + tab, String(Date.now() + ms)); } catch (e) { /* storage full: this tab still knows */ } };
+  function replyStep(chat) {         // returns what to call when the request has ended
+    const id = chat || 'new', r = replies.get(id) || { open: 0, timer: 0 };
+    replies.set(id, r); r.open++; clearTimeout(r.timer); noteReply(id, REPLY_MS);
+    window.__reachReplying = replies.size;          // reach-code.js tells the app, which doesn't update itself meanwhile
+    let over = false;
+    return () => {
+      if (over) return;
+      over = true;
+      if (--r.open > 0) return;
+      noteReply(id, 10000);
+      r.timer = setTimeout(() => { replies.delete(id); localStorage.removeItem(REPLY + id + '.' + tab); window.__reachReplying = replies.size; }, 10000);
+    };
+  }
+  setInterval(() => { for (const [id, r] of replies) if (r.open > 0) noteReply(id, REPLY_MS); }, 30000);
+  window.addEventListener('pagehide', () => { for (const id of replies.keys()) localStorage.removeItem(REPLY + id + '.' + tab); });   // a reply ends with its page
+  window.addEventListener('pageshow', () => { for (const [id, r] of replies) if (r.open > 0) noteReply(id, REPLY_MS); });
+  // in this chat (every chat without an id), in this tab or another one
+  function replying(id) {
+    if (id ? replies.has(id) : replies.size) return true;
+    let yes = false;
+    for (const k of Object.keys(localStorage)) {
+      if (!k.startsWith(REPLY)) continue;
+      const left = Number(localStorage.getItem(k)) - Date.now();
+      if (!(left > 0 && left <= REPLY_MS + 5000)) localStorage.removeItem(k);      // its tab crashed
+      else if (!id || k.startsWith(REPLY + id + '.')) yes = true;
+    }
+    return yes;
+  }
   // The Reach App's tools are called over one connection for all chats, without the reply's signal. So the calls each
   // reply asks for are noted here, and a call is matched to its chat by name and arguments. A note ends with its reply:
   // when the user stops it, or when the chat sends its next request.
@@ -96,9 +132,12 @@
     chat = chat || chatId();
     if (chat) m.params._meta = { ...(m.params._meta || {}), 'reach/chat': chat };
     working.set(chat, (working.get(chat) || 0) + 1);
+    const over = replyStep(chat);
     try { return await send({ ...init, body: JSON.stringify(m) }); }
-    finally { working.set(chat, working.get(chat) - 1); if (!working.get(chat)) working.delete(chat); }
+    finally { over(); working.set(chat, working.get(chat) - 1); if (!working.get(chat)) working.delete(chat); }
   }
+
+  async function ended(r) { const rd = r.body.getReader(); while (!(await rd.read()).done) { /* only its end counts */ } }
 
   // Every tool call carries its chat's id, so each chat uses its own notebook.
   // The chat page's framework assigns its own window.fetch after this script runs. So the wrapper stays on
@@ -154,17 +193,21 @@
     const RC = window.__REACH_CODE;
     if (RC && init && typeof init.body === 'string' && init.body.includes('"tools/call"') && String(input && (input.href || input.url) || input) === 'http://127.0.0.1:' + RC.port + '/mcp') return labelled(init, inner);
     p = inner(init);
-    if (RC && chat) {
-      window.__reachReplying = (window.__reachReplying || 0) + 1;
-      p.then((r) => { if (r.ok && r.body) return noteCalls(r.clone(), chat, signalOf(input, init)); }).catch(() => {}).then(() => { window.__reachReplying--; });
-    }
+    if (RC && chat) p.then((r) => { if (r.ok && r.body) return noteCalls(r.clone(), chat, signalOf(input, init)); }).catch(() => {});
+    // p is there when the answer begins; this, when it has ended
+    const whole = isTool || isModel ? p.then((r) => (r.body ? ended(r.clone()) : null)).catch(() => {}) : null;
+    // a reply's calls can be stopped; the chat page's own look at the server when it opens can't, and is no reply
+    if (whole && (isModel || signalOf(input, init))) whole.then(replyStep(chat || chatOf(signalOf(input, init))));
     if (isTool || isModel) {
+      if (window.__reachLeak) window.__reachLeak(whole, origFetch);     // reach-leak.js: the question before private text goes out. A deep search begins its answer at once and asks much later
       depthCalls++; watchDepth();
       p.then(() => {}, () => {}).then(() => { depthCalls--; });
     }
     if (isModel) {
       modelCalls++; watchWaiting();
-      p.then(() => {}, () => {}).then(() => { modelCalls--; setTimeout(() => { if (window.__reachCheckMemory) window.__reachCheckMemory(); }, 1500); });
+      const check = () => { if (window.__reachCheckMemory) window.__reachCheckMemory(); };
+      p.then(() => {}, () => {}).then(() => { modelCalls--; setTimeout(check, 1500); });
+      whole.then(() => setTimeout(check, 1200));      // the gateway looks an answer over when it has ended
     }
     if (isMemTool) p.then(() => {}, () => {}).then(() => setTimeout(() => { if (window.__reachCheckMemory) window.__reachCheckMemory(); }, 800));
     return p;
@@ -200,7 +243,7 @@
       if (kind === 'ask') {
         el.innerHTML = `<div>This needs a web search. How far should it go?</div>
           <div class="row"><button data-d="quick"><b>Quick</b><small>a few sources, a minute or two</small></button>
-          <button data-d="deep"><b>Deep</b><small>many sources, several minutes</small></button></div>
+          <button data-d="deep"${s.deep_minutes ? ' title="Keep this page open until the answer is there: closing or reloading it ends the search."' : ''}><b>Deep</b><small>${s.deep_minutes ? `a plan, many sources, every claim checked: up to ${s.deep_minutes} minutes` : 'many sources, several minutes'}</small></button></div>
           <label><input type="checkbox"> Always do this (change it on the Account page)</label>`;
         el.querySelectorAll('button').forEach((b) => { b.onclick = async () => {
           el.querySelectorAll('button').forEach((x) => { x.disabled = true; });
@@ -210,22 +253,54 @@
             el.remove();
           } catch (e) { el.querySelectorAll('button').forEach((x) => { x.disabled = false; }); }
         }; });
-      } else el.innerHTML = '<div class="now"></div><div class="why"></div>';
+      } else el.innerHTML = '<ol class="plan" hidden></ol><div class="now"></div><div class="why"></div>';
       document.body.appendChild(el);
     }
     if (kind !== 'show') return;
     const m = Math.floor(s.seconds / 60), time = m ? `${m} min ${s.seconds % 60} s` : `${s.seconds} s`;
     const quick = s.depth === 'quick', n = (x, one) => `${x} ${one}${x === 1 ? '' : one === 'search' ? 'es' : 's'}`;
-    el.querySelector('.now').textContent = `${quick ? 'Quick' : 'Deep'} search: ${s.now || 'reading what it found'}`;
+    el.querySelector('div.now').textContent = `${quick ? 'Quick' : 'Deep'} search: ${s.now || 'reading what it found'}`;
+    if (s.work) { showPlan(el, s.work, chat); el.querySelector('.why').textContent = `${n(s.searches, 'search')}, ${n(s.pages, 'page')}, ${time} of at most ${s.work.minutes} min. ${n(s.work.passed, 'claim')} confirmed, ${s.work.dropped} dropped. Keep this page open: closing or reloading it ends the search.`; return; }
     el.querySelector('.why').textContent = quick
       ? `${s.searches} of at most ${s.max_searches} searches, ${s.pages} of ${s.max_pages} pages, ${time}`
       : `${n(s.searches, 'search')}, ${n(s.pages, 'page')}, ${time}. Deep search checks many free public sources, and each one asks automated tools to go slowly. This can take several minutes; Reach is working, not stuck.`;
   }
 
+  function showPlan(el, work, chat) {
+    const list = el.querySelector('.plan'), now = JSON.stringify(work.steps);
+    if (el.dataset.plan !== now) {
+      el.dataset.plan = now; list.hidden = false; list.textContent = '';
+      for (const s of work.steps) {
+        const li = document.createElement('li'); li.className = s.state; li.textContent = s.text;
+        if (s.state === 'done') li.setAttribute('aria-label', s.text + ' (done)');
+        if (s.state === 'now') li.setAttribute('aria-current', 'step');
+        list.appendChild(li);
+      }
+      const at = list.querySelector('.now'); if (at) list.scrollTop = at.offsetTop - list.offsetTop - 20;
+    }
+    let stop = el.querySelector('button.stop');
+    if (!stop) {
+      stop = document.createElement('button'); stop.className = 'stop'; stop.textContent = 'Stop and show what was found';
+      stop.onclick = async () => {
+        stop.disabled = true;
+        try {
+          await origFetch('/reach/api/depth?chat=' + encodeURIComponent(chat), { method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', 'X-Reach': '1' }, body: JSON.stringify({ stop: true }) });
+        } catch (e) { stop.disabled = false; }
+      };
+      el.appendChild(stop);
+    }
+    stop.hidden = !work.running;
+  }
+
   // ---------- the credit Poly Haven asks for, under every answer that used its assets ----------
+  const creditSeen = new WeakMap();     // message -> the length of its text when it was last looked at
   setInterval(() => {
     document.querySelectorAll('.chat-message').forEach((m) => {
-      if (m.querySelector('.reach-credit, .markdown-system-content') || !/\bassets_(search|files)\b|polyhaven\.(com|org)/.test(m.textContent)) return;
+      const long = m.textContent.length;
+      if (creditSeen.get(m) === long) return;
+      creditSeen.set(m, long);
+      if (m.querySelector('.reach-credit, .markdown-system-content, .chat-message-user') || !/\bassets_(search|files)\b|polyhaven\.(com|org)/.test(m.textContent)) return;
       const c = document.createElement('div'); c.className = 'reach-credit';
       c.innerHTML = '<a href="https://polyhaven.com" target="_blank" rel="noopener noreferrer">Powered by Poly Haven</a>';
       m.appendChild(c);
@@ -253,7 +328,6 @@
     if (!el) { el = document.createElement('div'); el.id = 'reach-wait'; el.setAttribute('role', 'status'); document.body.appendChild(el); }
     const who = String(b.using || 'another request').replace(/[<>&"]/g, '');
     const more = b.ahead > 1 ? ` (${b.ahead} requests ahead)` : '';
-    const note = String(b.note || '').replace(/[<>&"]/g, '');
     el.innerHTML = `<span class="dot"></span>Waiting for the model: <b>${who}</b> is using it${more}. Your message starts as soon as it finishes.`;
   }
   const stateKey = () => 'reach.sync.' + user;
@@ -273,6 +347,7 @@
         <a href="/reach/pages" target="_blank">Live pages</a>
         <a href="/reach/notebooks" target="_blank">All notebooks</a>
         <a href="/reach/jobs" target="_blank">Research jobs</a>
+        <a href="/reach/schedules" target="_blank">Scheduled tasks</a>
         <a href="/reach/account" target="_blank">Account</a>
         <a href="#" id="reach-signout">Sign out</a>
         <div id="reach-sync-status"></div>
@@ -292,13 +367,27 @@
   }
   const status = (t) => { const s = document.getElementById('reach-sync-status'); if (s) s.textContent = t; };
 
+  const mayReload = () => !replying() || confirm('A reply is still being written. Loading the page again ends it. Go on?');
+
   function notice(text) {
     if (document.getElementById('reach-notice')) return;
     const n = document.createElement('div');
     n.id = 'reach-notice';
     n.innerHTML = `${text} <button>Refresh</button>`;
-    n.querySelector('button').onclick = () => location.reload();
+    n.querySelector('button').onclick = () => { if (mayReload()) location.reload(); };
     document.body.appendChild(n);
+  }
+
+  // Saving has failed three times in a row: that must be seen, not only a line in the closed menu.
+  let failed = 0;
+  function saving(error) {
+    failed = error ? failed + 1 : 0;
+    const old = document.getElementById('reach-unsaved');
+    if (failed < 3) { if (old && !failed) old.remove(); return; }
+    const n = old || document.createElement('div');
+    n.id = 'reach-unsaved'; n.setAttribute('role', 'alert');
+    n.textContent = 'Your chats aren’t being saved to your account: ' + error;
+    if (!old && document.body) document.body.appendChild(n);
   }
 
   // ---------- managed settings (set by Reach updates; nothing on this device can override them) ----------
@@ -434,9 +523,9 @@
   let leaving = false;
   window.addEventListener('pagehide', () => { leaving = true; release(); });
   window.addEventListener('pageshow', () => { leaving = false; });
-  const savedState = () => {
+  const savedState = (of = user) => {
     let st = null;
-    try { st = JSON.parse(localStorage.getItem(stateKey()) || 'null'); } catch (e) {}
+    try { st = JSON.parse(localStorage.getItem('reach.sync.' + of) || 'null'); } catch (e) {}
     st = { convs: {}, revs: {}, hashes: {}, ...(st || {}) };
     // a state saved by an earlier version has no message marks: compare with the account once more
     for (const k of Object.values(st.convs)) if (k.base === undefined) { k.base = k.sigBase; k.full = (k.sig || '').startsWith(k.sigBase + '|') ? k.sig.slice(k.sigBase.length + 1) : ''; }
@@ -450,12 +539,20 @@
 
   // Puts the account's version of a chat on this device. Messages that only this device has are kept as a second chat.
   async function adopt(id, lm) {
+    const k = state.convs[id];
+    if (k && (k.sent || []).includes(lm)) {   // this device's own save, whose answer got lost: send only what is new since
+      k.lm = lm; k.base = ''; delete k.sent; saveState();
+      return false;
+    }
+    if (replying(id)) return false;           // the page writes the answer under the message ids it knows
     extend();
     const data = await api('sync/conv?id=' + encodeURIComponent(id));
     if (!data || !data.conversation) return false;
     const theirs = new Map((data.messages || []).map((m) => [m.id, m]));
     const part = (a, b) => String(b || '').startsWith(String(a || ''));
+    let late = false;
     await db.transaction('rw', T('conversations'), T('messages'), async () => {
+      if ((late = replying(id))) return;      // a reply began while the account's version was on its way
       const local = await T('conversations').get(id), mine = local ? await msgsOf(id) : [];
       const known = state.convs[id];
       const dirty = !known || known.base !== baseSig(local || {}) || known.full !== fullSig(mine);
@@ -469,6 +566,7 @@
       await T('conversations').put(data.conversation);
       if (theirs.size) await T('messages').bulkPut(data.messages);
     });
+    if (late) return false;
     state.convs[id] = inStep(Math.max(lm || 0, data.stamp || 0), data.conversation, data.messages || []);
     return true;
   }
@@ -476,12 +574,16 @@
   // ---------- a deleted chat's notebook ----------
   // The page deletes a chat itself. Here its delete in this tab is noticed, so the question comes where the user clicked:
   // not for a chat another device or another tab deleted, nor for what Reach clears itself.
+  const GONE = () => 'reach.gone.' + user;
+  const goneHere = () => { try { return JSON.parse(localStorage.getItem(GONE()) || '[]'); } catch (e) { return []; } };
+  const setGone = (ids) => { if (ids.length) localStorage.setItem(GONE(), JSON.stringify(ids.slice(-5000))); else localStorage.removeItem(GONE()); };
+  function deletedHere(id) { if (user) setGone([...goneHere().filter((x) => x !== id), id]); }      // so that an empty list of chats isn't taken for a lost one
   const ours = new Set();          // chats this script takes away (deleted on another device)
   let gone = new Set(), askTimer = 0, asking = false;
   const idbDelete = IDBObjectStore.prototype.delete;
   IDBObjectStore.prototype.delete = function (key) {
     try {
-      if (this.name === 'conversations' && typeof key === 'string' && !ours.has(key)) { gone.add(key); clearTimeout(askTimer); askTimer = setTimeout(askNotebooks, 600); }
+      if (this.name === 'conversations' && typeof key === 'string' && !ours.has(key)) { deletedHere(key); gone.add(key); clearTimeout(askTimer); askTimer = setTimeout(askNotebooks, 600); }
     } catch (e) { /* the delete itself goes on */ }
     return idbDelete.apply(this, arguments);
   };
@@ -534,13 +636,15 @@
     const man = await api('sync/manifest');
     let changed = false;
     for (const id of man.deleted) {
-      if (await T('conversations').get(id)) {
+      if (await T('conversations').get(id)) await db.transaction('rw', T('conversations'), T('messages'), async () => {
+        const local = await T('conversations').get(id), k = state.convs[id];
+        // something here was never saved, or is being written: the chat stays, and push saves it again
+        if (!local || replying(id) || !k || k.base !== baseSig(local) || k.full !== fullSig(await msgsOf(id))) return;
         ours.add(id);
-        await db.transaction('rw', T('conversations'), T('messages'), async () => {
-          await T('messages').where('convId').equals(id).delete(); await T('conversations').delete(id);
-        });
+        await T('messages').where('convId').equals(id).delete(); await T('conversations').delete(id);
         changed = true;
-      }
+      });
+      ours.delete(id);
       delete state.convs[id];
     }
     for (const [id, lm] of Object.entries(man.convs)) {
@@ -574,65 +678,86 @@
     }
     saveState();
     if (changed) {
-      if (initial && !sessionStorage.getItem('reach.reloaded')) { sessionStorage.setItem('reach.reloaded', '1'); stopped = true; location.reload(); return; }   // the new page goes on; this one must not start a save
+      if (initial && !replying() && !sessionStorage.getItem('reach.reloaded')) { sessionStorage.setItem('reach.reloaded', '1'); stopped = true; location.reload(); return; }   // the new page goes on; this one must not start a save
       notice(initial ? 'Your chats were loaded from your account.' : 'Chats were updated on another device.');
     }
   }
 
   // ---------- push: this device -> account ----------
+  const clash = new Set();         // chats changed on another device too, while a reply is being written here: they wait for its end
   // Returns true when everything on this device is in the account (false: a chat changed on both sides and needs another pass).
   async function push(force) {
+    // one chat that can't be saved doesn't hold up the others; the first error is thrown at the end
+    let error = null, away = 0;
+    const attempt = async (save) => {
+      try { await save(); } catch (e) {
+        if (e.message === 'signed out' || e.message === 'another tab took over' || (e.away && ++away > 1)) throw e;
+        error = error || e; all = false;
+      }
+    };
     const active = chatId();
     if (active) opened.add(active);
     let all = true;
     const convs = await T('conversations').toArray();
     const ids = new Set(convs.map((c) => c.id));
-    for (const c of convs) {
+    for (const c of convs) await attempt(async () => {
       const isActive = c.id === active;
       const known = state.convs[c.id];
       let messages = null;
       if (known && known.base === baseSig(c)) {
-        if (!force && !opened.has(c.id)) continue;
+        if (!force && !opened.has(c.id)) return;
         messages = await msgsOf(c.id);
-        if (known.full === fullSig(messages)) continue;
+        if (known.full === fullSig(messages)) return;
       }
-      if (isActive && !force && known && Date.now() - lastActivePush < 15000) { all = false; continue; }
+      if (clash.has(c.id)) { if (replying(c.id)) { all = false; return; } clash.delete(c.id); }
+      if (isActive && !force && known && Date.now() - lastActivePush < 15000) { all = false; return; }
       messages = messages || await msgsOf(c.id);
       const base = (known && known.lm) || 0;
-      const stamp = Math.max(c.lastModified || 0, base + 1);
+      const stamp = Math.max(c.lastModified || 0, base + 1) + Math.floor(Math.random() * 1000) / 1024;      // no other save has the same one
       extend();
+      // noted before it is sent: when the answer gets lost, the account's new version is known to be this one
+      state.convs[c.id] = { ...(known || { lm: 0, base: '', full: '' }), sent: [...((known && known.sent) || []), stamp].slice(-20) };
+      saveState();
       const r = await api('sync/conv', { method: 'PUT', body: JSON.stringify({ conversation: c, messages, stamp, base }) });
       if (r.conflict) {
         const other = savedState().convs[c.id];
         if (other && other.lm >= r.lm) state.convs[c.id] = other;   // another tab of this browser saved it: nothing to fetch
+        else if (replying(c.id) && !state.convs[c.id].sent.includes(r.lm)) clash.add(c.id);
         else if (await adopt(c.id, r.lm)) notice('A chat was changed on another device too. If both had new messages, yours are in a second chat.');
         all = false;
       } else state.convs[c.id] = inStep(stamp, c, messages);
       if (isActive) lastActivePush = Date.now();
       saveState();
-    }
-    for (const id of Object.keys(state.convs)) {
-      if (ids.has(id) || await T('conversations').get(id)) continue;
-      if (!live()) return false;
+    });
+    for (const id of Object.keys(state.convs)) await attempt(async () => {
+      if (ids.has(id) || await T('conversations').get(id)) return;
+      if (!live()) throw new Error('signed out');
       extend();
-      await api('sync/conv?id=' + encodeURIComponent(id), { method: 'DELETE' }); delete state.convs[id]; saveState();
-    }
-    const groups = await T('groups').toArray();
-    const gh = hash(JSON.stringify(groups));
-    if (gh !== state.hashes.groups) {
-      const r = await api('sync/blob/groups', { method: 'PUT', body: JSON.stringify({ data: groups }) });
-      state.hashes.groups = gh; state.revs.groups = r.rev; saveState();
-    }
-    for (const kind of ['config', 'overrides']) {
+      const k = state.convs[id];
+      const r = await api('sync/conv?id=' + encodeURIComponent(id) + '&base=' + (k.lm || 0) + '&sent=' + (k.sent || []).join(','), { method: 'DELETE' });
+      if (r.conflict) notice('A chat you deleted has newer messages from another device, so it was kept.');      // the next pull brings it back
+      delete state.convs[id]; saveState();
+      setGone(goneHere().filter((x) => x !== id));
+    });
+    await attempt(async () => {
+      const groups = await T('groups').toArray();
+      const gh = hash(JSON.stringify(groups));
+      if (gh !== state.hashes.groups) {
+        const r = await api('sync/blob/groups', { method: 'PUT', body: JSON.stringify({ data: groups }) });
+        state.hashes.groups = gh; state.revs.groups = r.rev; saveState();
+      }
+    });
+    for (const kind of ['config', 'overrides']) await attempt(async () => {
       let v = localStorage.getItem(CONFIG_KEYS[kind]);
-      if (v == null) continue;
+      if (v == null) return;
       if (kind === 'config') v = withoutManaged(v);
       const h = hash(v);
       if (h !== state.hashes[kind]) {
         const r = await api('sync/blob/' + kind, { method: 'PUT', body: JSON.stringify({ data: v }) });
         state.hashes[kind] = h; state.revs[kind] = r.rev; saveState();
       }
-    }
+    });
+    if (error) throw error;
     status('Saved to your account ' + new Date().toLocaleTimeString());
     return all;
   }
@@ -641,8 +766,8 @@
     if (busy || stopped || leaving) return false;
     if (!live()) { stopped = true; notice('You signed out or in again in another tab.'); return false; }
     busy = true;
-    try { if (!(await lease())) return false; state = savedState(); await fn(...a); return true; }
-    catch (e) { if (e.message !== 'signed out') { console.warn('[reach sync]', e); status('Sync problem: ' + e.message); } return true; }
+    try { if (!(await lease())) return false; state = savedState(); await fn(...a); if (fn === push) saving(null); return true; }
+    catch (e) { if (e.message !== 'signed out' && e.message !== 'another tab took over') { console.warn('[reach sync]', e); status('Sync problem: ' + e.message); if (fn === push) saving(e.message); } return true; }
     finally { release(); busy = false; }
   }
   // the same, but waits for its turn
@@ -652,6 +777,7 @@
 
   async function signOut() {
     if (stopped && live()) return;   // already signing out
+    if (replying() && !confirm('A reply is still being written. Sign out anyway? The part being written now will be lost.')) return;
     if (db && live()) {
       stopped = true;
       for (let i = 0; busy && i < 300; i++) await new Promise((r) => setTimeout(r, 100));
@@ -668,13 +794,14 @@
         await wipeLocal();
       } catch (e) {
         console.warn('[reach]', e);
-        localStorage.setItem(EPOCH, epoch);
+        if (!localStorage.getItem(EPOCH)) localStorage.setItem(EPOCH, epoch);
         release();
         stopped = false;
         if (e.message !== 'signed out') alert('Your chats could not be saved to your account, so you are still signed in. Try again in a moment.\n\n' + e.message);
         return;
       }
       localStorage.removeItem(stateKey());
+      setGone([]);
       release();
       for (const k of Object.values(CONFIG_KEYS)) localStorage.removeItem(k);
       localStorage.removeItem('reach.user');
@@ -684,28 +811,77 @@
     location.href = '/reach/logout';
   }
 
+  // Another account signs in, and this browser still holds chats of the previous one that were never saved. They are neither
+  // wiped nor sent: only that account can save them. True when the user chose to delete them here.
+  async function unsavedChats() {
+    let n = 0;
+    for (const c of await T('conversations').toArray()) {
+      const k = state.convs[c.id];
+      if (!k || k.base !== baseSig(c) || k.full !== fullSig(await msgsOf(c.id))) n++;
+    }
+    return n;
+  }
+  function askPrevious(prev, n) {
+    return new Promise((done) => {
+      const d = document.createElement('div');
+      d.id = 'reach-previous'; d.className = 'reach-dlg';
+      d.innerHTML = `<div class="box" role="alertdialog" aria-modal="true" aria-labelledby="reach-previous-t"><h3 id="reach-previous-t">This browser still has ${n === 1 ? 'a chat' : n + ' chats'} of ${esc(prev)} that ${n === 1 ? 'wasn’t' : 'weren’t'} saved</h3>
+        <p>${n === 1 ? 'It can' : 'They can'} only be saved to the account ${esc(prev)}. Until then ${esc(user)} can’t use the chat page in this browser.</p>
+        <div class="row"><button class="del">Delete ${n === 1 ? 'it' : 'them'} from this browser</button><span></span><button class="ok">Sign in as ${esc(prev)} to save ${n === 1 ? 'it' : 'them'}</button></div></div>`;
+      document.documentElement.appendChild(d);      // beside the page, which can't be used meanwhile
+      if (document.body) document.body.inert = true;
+      d.querySelector('.ok').onclick = () => { location.href = '/reach/logout'; };
+      const del = d.querySelector('.del');
+      del.onclick = (e) => {
+        if (!e.isTrusted) return;
+        if (!del.dataset.sure) { del.dataset.sure = '1'; del.textContent = `Click again to delete ${n === 1 ? 'it' : 'them'} for good`; return; }
+        if (document.body) document.body.inert = false;
+        d.remove(); done();
+      };
+      d.querySelector('.ok').focus();
+    });
+  }
+
   async function start() {
     const me = await api('me');
     user = me.user;
     if (document.body) menu(); else document.addEventListener('DOMContentLoaded', menu);
-    new MutationObserver(paintModel).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
-    db = await openDb();
+    let painting = null;                // at most four times a second, however fast an answer comes in
+    paintModel();
+    new MutationObserver(() => { painting = painting || setTimeout(() => { painting = null; paintModel(); }, 250); }).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    // "Sign out" on the account pages comes by here, so that what isn't saved yet is saved first
+    const leave = new URLSearchParams(location.search).has('reach-signout');
+    if (leave) history.replaceState(history.state, '', location.pathname + location.hash);
+    try { db = await openDb(); } catch (e) { if (!leave) throw e; location.href = '/reach/logout'; return; }
     const prev = localStorage.getItem('reach.user');
-    state = savedState();
-    if (prev && prev !== user) {
-      // another account used this browser: its chats stay in that account, not here
+    const other = !!prev && prev !== user;
+    state = savedState(other ? prev : user);
+    if (other) {
+      // another account used this browser: its chats are in that account, not here
+      const n = await unsavedChats();
+      if (n) await askPrevious(prev, n);
+      localStorage.removeItem(EPOCH);      // its tabs stop before the chats go
       await wipeLocal();
+      localStorage.removeItem('reach.sync.' + prev);
+      localStorage.removeItem('reach.gone.' + prev);
       for (const k of Object.values(CONFIG_KEYS)) localStorage.removeItem(k);
       state = { convs: {}, revs: {}, hashes: {} };
     }
     epoch = localStorage.getItem(EPOCH);
-    const lost = Object.keys(state.convs).length > 0 && !(await T('conversations').count());
+    const onPurpose = new Set(goneHere());      // all chats deleted just before the page was closed: that isn't a loss
+    const lost = Object.keys(state.convs).some((id) => !onPurpose.has(id)) && !(await T('conversations').count());
+    if (prev !== user || lost) setGone([]);
     if (prev !== user || lost) state = { convs: {}, revs: {}, hashes: {} };   // signed in afresh, or the browser lost its chats: what was known before says nothing about deleted chats
     if (prev !== user || lost || !epoch) { epoch = newId(); localStorage.setItem(EPOCH, epoch); }
     // first sign-in on this browser keeps its existing chats and saves them to the account
     localStorage.setItem('reach.user', user);
     saveState();
+    if (leave) { await signOut(); if (stopped) return; }      // it goes on here only when the chats couldn't be saved
     await inTurn(pull, true);
+    if (other && !stopped) {        // the page still lists the previous account's chats
+      if (!replying()) { stopped = true; location.reload(); return; }
+      notice('Another account was used in this browser before.');
+    }
     await inTurn(push, false);
     // one after the other: with a timer each, one of them kept finding the other at work and was skipped
     let pulled = Date.now();
@@ -830,6 +1006,7 @@
         go.href = n.link;
         go.onclick = async (ev) => {
           ev.preventDefault();
+          if (!mayReload()) return;       // the notice stays
           seen();
           // fetch the new chat into this browser first, so the page can open it after the reload
           await inTurn(pull, false);
@@ -843,7 +1020,7 @@
   setTimeout(checkNotices, 4000);
   setInterval(checkNotices, 60000);
 
-  // ---------- memories waiting for the user's OK (saved after web content: update list 4, B5) ----------
+  // ---------- memories waiting for the user's OK (saved after web content) ----------
   async function checkMemory() {
     let r;
     try { r = await api('memory/pending'); } catch (e) { return; }
@@ -866,24 +1043,25 @@
       box.appendChild(el);
     }
   }
+  const marksSeen = () => { try { return JSON.parse(localStorage.getItem('reach.marksSeen')) || []; } catch (e) { return []; } };
   window.__reachCheckMemory = async function () {
     checkMemory();
-    // marks the gateway put on this chat's answers (update list 4, F4 and F5); shown once each, the answer itself is unchanged
+    // marks the gateway put on this chat's answers; shown once each, the answer itself is unchanged
     const id = chatId();
     if (!id) return;
     let r;
     try { r = await api('marks?chat=' + encodeURIComponent(id)); } catch (e) { return; }
     let box = document.getElementById('reach-notices');
     for (const m of (r && r.marks) || []) {
-      const key = 'mark-' + id + '-' + m.time + '-' + m.kind;
-      if (sessionStorage.getItem(key) || (box && box.querySelector(`[data-id="${key}"]`))) continue;
+      const key = 'mark-' + id + '-' + m.at + '-' + m.kind;
+      if (marksSeen().includes(key) || (box && box.querySelector(`[data-id="${key}"]`))) continue;
       if (!box) { box = document.createElement('div'); box.id = 'reach-notices'; document.body.appendChild(box); }
       const el = document.createElement('div');
       el.className = 'reach-notice reach-mark';
       el.dataset.id = key;
       el.innerHTML = '<span class="t"></span><button class="drop">OK</button>';
       el.querySelector('.t').textContent = '⚠ Reach check: ' + m.text;
-      el.querySelector('.drop').onclick = () => { sessionStorage.setItem(key, '1'); el.remove(); };
+      el.querySelector('.drop').onclick = () => { localStorage.setItem('reach.marksSeen', JSON.stringify([...marksSeen(), key].slice(-50))); el.remove(); };
       box.appendChild(el);
     }
   };
@@ -997,7 +1175,7 @@
     replay(() => target.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, composed: true, clipboardData: dt })));
   }, true);
 
-  // ---------- the chat page's run_javascript and search_chats are switched off in Reach (merge, built-in tools fix) ----------
+  // ---------- the chat page's run_javascript and search_chats are switched off in Reach ----------
   // The gateway's head script puts both keys in LlamaUi.disabledToolKeys before the page starts. Saved chats keep their
   // own copy of that list, which the page uses instead, so each saved chat is updated too; and a page migration could
   // turn a tool back on, so the state is checked again after the page has started (see checkSelfTest).
@@ -1045,7 +1223,7 @@
   const pageOffStart = pageOffChats().then((n) => { if (n) { console.info('[reach] switched off 2 page tools in', n, 'saved chats'); reloadOnce(); } })
     .catch((e) => console.warn('[reach] page tools', e));
 
-  // ---------- page self-test (list 4 B13, merge U4): the gateway checks the chat page for the hooks listed at the top ----------
+  // ---------- page self-test: the gateway checks the chat page for the hooks listed at the top ----------
   function selfTestBanner(text) {
     let b = document.getElementById('reach-selftest');
     if (!b) { b = document.createElement('div'); b.id = 'reach-selftest'; b.setAttribute('role', 'alert'); document.body.appendChild(b); }

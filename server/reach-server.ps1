@@ -17,7 +17,14 @@ $Ver = $PSScriptRoot
 $Home_ = if ((Split-Path -Leaf (Split-Path -Parent $Ver)) -eq 'versions') { Split-Path -Parent (Split-Path -Parent $Ver) } else { $Ver }
 $cfgFile = Join-Path $Home_ 'reach-server.json'
 $Data = $env:REACH_DATA
-if (-not $Data -and (Test-Path $cfgFile)) { $Data = (Get-Content $cfgFile -Raw -Encoding UTF8 | ConvertFrom-Json).data }
+if (-not $Data -and (Test-Path $cfgFile)) {
+    try { $Data = (Get-Content $cfgFile -Raw -Encoding UTF8 | ConvertFrom-Json).data } catch {}
+    if (-not $Data) {          # never go on with another, empty data folder
+        Write-Host "Reach's record of its data folder is damaged ($cfgFile). Run the installer again to repair it: $Home_\Reach Server Setup.exe. Your chats and notebooks are not affected." -ForegroundColor Red
+        if ($Action -eq 'start') { try { [void](Read-Host 'Press Enter to close') } catch {} }
+        exit 1
+    }
+}
 if (-not $Data) { $Data = Join-Path $env:ProgramData 'Reach' }
 $App = Join-Path $Ver 'app'
 $RD = Join-Path $Data 'reach-data'
@@ -25,6 +32,23 @@ $Settings = Join-Path $Data 'settings'
 $Log = Join-Path $RD 'restart.log'
 foreach ($d in $RD, $Settings, (Join-Path $Data 'notebook'), (Join-Path $Data 'models')) { New-Item -ItemType Directory -Force $d | Out-Null }
 
+# An error ends this script. Its window stays open when the user started it from a shortcut (from Explorer), so it can be read.
+function Wait-Reader {
+    try {
+        $me = Get-CimInstance Win32_Process -Filter "ProcessId=$PID"
+        if ((Get-Process -Id $me.ParentProcessId).ProcessName -ne 'explorer') { return }
+        $host.UI.RawUI.WindowTitle = 'Reach Server - a problem: open this window'
+        Read-Host 'Press Enter to close'
+    } catch {}
+}
+trap {
+    Write-Host "$_" -ForegroundColor Red
+    [Console]::Error.WriteLine("$_ ($($_.InvocationInfo.ScriptLineNumber))")
+    try { Write-Log "error: $_" } catch {}
+    if ($Lock) { $Lock.Close() }
+    Wait-Reader
+    exit 1
+}
 function Write-Log([string]$t) { Add-Content -Path $Log -Encoding UTF8 -Value ("{0} {1}" -f (Get-Date -Format s), $t) }
 
 # ---------------------------------------------------------------- settings (server.ini)
@@ -54,6 +78,7 @@ $Ldr = "$Project-local-deep-research-1"
 $Python = Join-Path $Home_ 'python\python.exe'
 if (-not (Test-Path $Python)) { $Python = (Get-Command python.exe -ErrorAction SilentlyContinue).Source }
 $Llama = Join-Path $Home_ 'llama\llama-server.exe'
+$Again = "Run the Reach Server installer again: $Home_\Reach Server Setup.exe"
 $Flag = Join-Path $RD 'stopping.flag'
 $ModelPid = Join-Path $RD 'model-server.pid'
 $GatewayPid = Join-Path $RD 'gateway.pid'
@@ -110,6 +135,7 @@ function Stop-Tree([int]$id) {
     while ((Get-Date) -lt $deadline -and @($todo | Where-Object { -not $keep.ContainsKey($_) -and (Get-Process -Id $_ -ErrorAction SilentlyContinue) }).Count) { Start-Sleep -Milliseconds 300 }
 }
 
+$Still = @()          # what Stop could not end
 function Stop-ByPidFile([string]$file, [string]$commandHas = '') {
     if (-not (Test-Path $file)) { return }
     $id = 0
@@ -118,7 +144,10 @@ function Stop-ByPidFile([string]$file, [string]$commandHas = '') {
         # only a process that is ours (a pid can be reused by another program)
         $ours = $p -and $(if ($commandHas) { ([string]$p.CommandLine).IndexOf($commandHas, [StringComparison]::OrdinalIgnoreCase) -ge 0 }
                           else { ([string]$p.ExecutablePath).StartsWith($Home_ + '\', [StringComparison]::OrdinalIgnoreCase) })
-        if ($ours) { Stop-Tree $id }
+        if ($ours) {
+            Stop-Tree $id
+            if (Get-Process -Id $id -ErrorAction SilentlyContinue) { $script:Still += "$($p.Name) (process $id)"; return }     # the file stays, so the next stop finds it
+        }
     }
     Remove-Item $file -ErrorAction SilentlyContinue
 }
@@ -154,9 +183,22 @@ function Stop-Reach {
     Write-Host 'Stopping the gateway...'
     Stop-ByPidFile $GatewayPid
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $App 'reach-cleanup.ps1') -Data $Data -LdrContainer $Ldr -Report 'stop'
-    Write-Log 'stopped'
+    # the two ports as well: something of Reach's that no file named would still answer there
+    foreach ($c in @(Get-NetTCPConnection -State Listen -LocalPort $GatewayPort, $ModelPort -ErrorAction SilentlyContinue | Sort-Object OwningProcess -Unique)) {
+        $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($c.OwningProcess)" -ErrorAction SilentlyContinue
+        if (-not $p) { continue }
+        if (([string]$p.ExecutablePath).StartsWith($Home_ + '\', [StringComparison]::OrdinalIgnoreCase)) { $script:Still += "$($p.Name) (process $($p.ProcessId)) on port $($c.LocalPort)" }
+        else { Write-Host "Port $($c.LocalPort) is used by another program: $($p.Name)." }
+    }
+    Write-Log $(if ($Still) { "stop: still running: $($Still -join ', ')" } else { 'stopped' })
 }
-if ($Action -eq 'stop') { Stop-Reach; Write-Host 'Reach is stopped.'; exit 0 }
+if ($Action -eq 'stop') {
+    Stop-Reach
+    if (-not $Still) { Write-Host 'Reach is stopped.'; exit 0 }
+    Write-Host "Reach could not be stopped completely. Still running: $($Still -join ', '). Try again, or restart Windows." -ForegroundColor Red
+    Wait-Reader
+    exit 1
+}
 
 # ---------------------------------------------------------------- the model server's arguments
 # The KV cache type (q8_0), sampling and reasoning are fixed here, not settings. $fit comes from fit.ps1.
@@ -255,6 +297,7 @@ function Set-DockerEnv {
     $scripts = Join-Path $Data 'research-scripts'
     New-Item -ItemType Directory -Force $scripts | Out-Null
     Copy-Item (Join-Path $Ver 'research\scripts\*') $scripts -Force
+    Copy-Item (Join-Path $App 'pace.py') $scripts -Force
     $sx = Join-Path $Data 'searxng'
     New-Item -ItemType Directory -Force $sx | Out-Null
     Copy-Item (Join-Path $Ver 'templates\searxng\settings.yml') (Join-Path $sx 'settings.yml') -Force
@@ -268,6 +311,7 @@ function Set-DockerEnv {
 $Sandbox = if ($env:REACH_SANDBOX_IMAGE) { $env:REACH_SANDBOX_IMAGE } else { 'reach-sandbox:1' }   # the variable is for tests
 # The fingerprint of the sandbox files up to 1.6.8. Images built before 1.6.8 carry none, and were all made from these files.
 $FirstSandbox = '76d42d02173453c4be427a9c4569b37afc8f984be9a652804a7059cb1e557fba'
+$FirstBase = '0a875ed9fe8106327af30255166b9d7848c8ddef342251e78bcd9111b2157214'          # their Dockerfile, as in build-sandbox.ps1
 function Get-StaleImages {
     # the pinned browser when it isn't on this PC, and the code sandbox when it was built from other files than this version's
     $stale = @()
@@ -280,12 +324,43 @@ function Get-StaleImages {
     return , $stale
 }
 
+function Start-Renewal {
+    # The browser and the code sandbox, when one is missing or from another version. In the background, after Reach answers:
+    # a version that never gets that far leaves the images as they are for the version Reach goes back to.
+    $stale = Get-StaleImages
+    if (-not $stale.Count) { return $null }
+    $load = @()
+    if (@($stale | Where-Object { $_ -ne 'sandbox' }).Count) { $load += 'the browser (about 1.7 GB)' }
+    if ($stale -contains 'sandbox') {
+        $labels = Invoke-Docker @('image', 'inspect', $Sandbox, '--format', '{{json .Config.Labels}}') 30
+        $base = (Get-FileHash (Join-Path $Ver 'sandbox\Dockerfile') -Algorithm SHA256).Hash.ToLowerInvariant()
+        $was = if ("$labels" -match '"reach\.sandbox-base":"([0-9a-f]+)"') { $Matches[1] } else { $FirstBase }
+        if ($null -eq $labels -or $was -ne $base) { $load += 'the code sandbox (several hundred MB)' }
+        else { Write-Host 'The code sandbox gets the new scripts of this version in the background; nothing is downloaded for it.' }
+    }
+    if ($load.Count) { Write-Host "Downloading in the background: $($load -join ' and '). You can use Reach meanwhile." }
+    return Start-Process powershell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" renew-docker" -WindowStyle Hidden -PassThru
+}
+
+function Show-Renewal {
+    $left = Get-StaleImages
+    if (-not $left.Count) { Write-Host 'The browser and the code sandbox are ready.'; return }
+    foreach ($s in $left) {
+        $what = if ($s -eq 'sandbox') { 'code sandbox' } else { 'browser' }
+        $image = if ($s -eq 'sandbox') { $Sandbox } else { $s }
+        $there = $null -ne (Invoke-Docker @('image', 'inspect', $image, '--format', '{{.Id}}') 30)
+        Write-Host "The $what could not be prepared: $(if ($there) { 'the older one stays in use' } else { 'that tool is missing for now' }). The next start of Reach tries again." -ForegroundColor Yellow
+    }
+}
+
 # ---------------------------------------------------------------- renew-docker
 if ($Action -eq 'renew-docker') {
     foreach ($s in (Get-StaleImages)) {
         Write-Log "renewing $s"
         if ($s -eq 'sandbox') { & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Ver 'build-sandbox.ps1') -Tag $Sandbox; $ok = $LASTEXITCODE -eq 0 }
         else { $ok = $null -ne (Invoke-Docker @('pull', $s) 3600) }
+        $n = if ($s -eq 'sandbox' -and $ok) { Invoke-Docker @('image', 'inspect', $Sandbox, '--format', '{{json .Config.Labels}}') 30 }
+        if ("$n" -match '"reach\.sandbox-builds":"(\d+)"' -and [int]$Matches[1] -ge 10) { Write-Log "the sandbox was updated $($Matches[1]) times in a row by laying new scripts over it; a full build would make it smaller" }
         Write-Log $(if ($ok) { "renewed $s" } else { "could not renew $s; the next start tries again" })
     }
     exit 0
@@ -293,14 +368,14 @@ if ($Action -eq 'renew-docker') {
 
 # ---------------------------------------------------------------- setup-docker
 if ($Action -eq 'setup-docker') {
-    if (-not $Docker) { Write-Host 'Docker Desktop is not installed (or research.docker = off in server.ini).'; exit 1 }
+    if (-not $Docker) { Write-Host 'Docker Desktop is not installed (or research.docker = off in server.ini).'; Wait-Reader; exit 1 }
     if (-not (Invoke-Docker @('info', '--format', '{{.ServerVersion}}') 15)) {
         $dd = Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe'
         if (Test-Path $dd) { Write-Host 'Starting Docker Desktop...'; Start-Process $dd }
         $deadline = (Get-Date).AddMinutes(5)
         while ((Get-Date) -lt $deadline -and -not (Invoke-Docker @('info', '--format', '{{.ServerVersion}}') 15)) { Start-Sleep 5 }
     }
-    if (-not (Invoke-Docker @('info', '--format', '{{.ServerVersion}}') 15)) { Write-Host 'Docker is not running. Start Docker Desktop, then run this again.'; exit 1 }
+    if (-not (Invoke-Docker @('info', '--format', '{{.ServerVersion}}') 15)) { Write-Host 'Docker is not running. Start Docker Desktop, then run this again.'; Wait-Reader; exit 1 }
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $App 'reach-keys.ps1') -Data $Data
     Set-DockerEnv
     $ok = $true
@@ -310,11 +385,13 @@ if ($Action -eq 'setup-docker') {
     Write-Host 'Downloading the browser (Playwright)...'
     if ($null -eq (Invoke-Docker @('pull', $pw) 3600)) { Write-Host 'That download failed.'; $ok = $false }
     Write-Host 'Building the code sandbox...'
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Ver 'build-sandbox.ps1')
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Ver 'build-sandbox.ps1') -Tag $Sandbox
     if ($LASTEXITCODE -ne 0) { $ok = $false }
     $env:REACH_SEARXNG_SECRET = $null
     if ($ok) { Write-Host 'RESEARCH TOOLS READY'; Write-Log 'setup-docker: ready'; exit 0 }
-    Write-Log 'setup-docker: incomplete'; exit 1
+    Write-Log 'setup-docker: incomplete'
+    Write-Host 'Not everything is ready; the lines above say what failed. Run this again later: what is already there stays.'
+    Wait-Reader; exit 1
 }
 
 # ---------------------------------------------------------------- check-model
@@ -352,10 +429,10 @@ catch {
 Remove-Item $Flag -ErrorAction SilentlyContinue
 Stop-ByPidFile $ModelPid          # left over if an earlier window was closed by force
 Set-Content -Path $LauncherPid -Value $PID -Encoding ASCII
-$env:REACH_CONTEXT = "$Context"
+$env:REACH_CONTEXT = "$Context"; $env:REACH_KEEP_REASONING = Get-Setting 'model.keep_reasoning' 'yes'
 $host.UI.RawUI.WindowTitle = 'Reach Server - close with "Stop Reach" in the Start menu'
-if (-not (Test-Path $Llama)) { throw "llama-server.exe is missing from $Home_\llama. Run the Reach Server installer again (Repair)." }
-if (-not $Python) { throw "Python is missing from $Home_\python. Run the Reach Server installer again (Repair)." }
+if (-not (Test-Path $Llama)) { throw "llama-server.exe is missing from $Home_\llama. $Again" }
+if (-not $Python) { throw "Python is missing from $Home_\python. $Again" }
 
 Write-Host 'Preparing Reach''s private keys...'
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $App 'reach-keys.ps1') -Data $Data
@@ -364,10 +441,6 @@ $env:REACH_HOME = $Home_; $env:REACH_DATA = $Data
 $env:REACH_GATEWAY_PORT = "$GatewayPort"; $env:REACH_UPSTREAM_PORT = "$ModelPort"
 $env:REACH_LDR_CONTAINER = $Ldr
 $env:LDR_LLM_LLAMACPP_API_KEY = (Get-Content (Join-Path $RD 'service-key.txt') -Raw).Trim()
-foreach ($k in 'tavily', 'serper', 'exa') {
-    $v = Get-Setting "research.$($k)_api_key"
-    if ($v) { [Environment]::SetEnvironmentVariable("LDR_SEARCH_ENGINE_WEB_$($k.ToUpper())_API_KEY", $v, 'Process') }
-}
 
 # Docker and the research tools (optional)
 $dockerUp = $false
@@ -388,15 +461,14 @@ if ($dockerUp) {
     # page reader's own Python environment is made inside the scripts folder on first use and kept
     Set-DockerEnv
     Write-Host 'Starting the research tools...'
+    $images = Invoke-Docker @('compose', '-p', $Project, '-f', (Join-Path $Ver 'research\docker-compose.yml'), 'config', '--images') 30
+    $missing = @($images | Where-Object { $_ -and $null -eq (Invoke-Docker @('image', 'inspect', $_, '--format', '{{.Id}}') 30) })
+    if ($missing.Count) { Write-Host "Downloading first, because it isn't on this PC yet: $(($missing | ForEach-Object { ($_ -split '[:@]')[0] }) -join ' and ') (up to about 5 GB). This can take several minutes." }
     $up = Invoke-Docker @('compose', '-p', $Project, '-f', (Join-Path $Ver 'research\docker-compose.yml'), 'up', '-d') 600
-    if ($null -eq $up) { Write-Host 'The research tools did not start; see "docker compose logs" for details.' -ForegroundColor Yellow; Write-Log 'research tools did not start' }
+    if ($null -eq $up) { Write-Host 'The research tools did not start, so web search, deep research and reading pages and PDFs are missing for now. The next start tries again; see "docker compose logs" for details.' -ForegroundColor Yellow; Write-Log 'research tools did not start' }
     $deadline = (Get-Date).AddMinutes(2)
     while ((Get-Date) -lt $deadline -and $null -eq (Invoke-Docker @('exec', $Ldr, 'true') 15)) { Start-Sleep 3 }
     $env:REACH_SEARXNG_SECRET = $null
-    if ((Get-StaleImages).Count) {
-        Write-Host 'The code sandbox or the browser is missing or from another version. It is prepared in the background; until then an older one is used if there is one.'
-        Start-Process powershell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" renew-docker" -WindowStyle Hidden
-    }
 }
 
 # the tool servers the model can use: all of them with Docker, the ones that don't need it without
@@ -426,7 +498,7 @@ if ($dockerUp) {
 
 # the model server. Start-Fitted handles a failed load; a model that ran and then stopped is started again (with a fresh
 # fit), unless that happens 3 times within a minute of being ready
-$quick = 0; $opened = $false
+$quick = 0; $opened = $false; $renewal = $null; $renewed = $false
 $ip = (Get-NetIPConfiguration -ErrorAction SilentlyContinue | Where-Object { $_.IPv4DefaultGateway -and $_.NetAdapter.Status -eq 'Up' } | Select-Object -First 1).IPv4Address.IPAddress
 while (-not (Test-Path $Flag)) {
     $p = Start-Fitted $ModelPort $mcp ''
@@ -437,13 +509,14 @@ while (-not (Test-Path $Flag)) {
     if (-not $up -and -not (Test-Path $Flag)) {
         Write-Host "Reach's page on port $GatewayPort did not start. The end of its log ($RD\gateway.log):" -ForegroundColor Red
         Get-Content "$RD\gateway.log" -Tail 15 -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $_" }
-        Write-Host 'Close this window and start Reach again. If it happens again, run the Reach Server installer and choose Repair.'
+        Write-Host "Close this window and start Reach again. If it happens again: $Again"
         Write-Log 'the gateway does not answer'
     }
     else { Write-Host "Reach is ready: http://localhost:$GatewayPort on this PC$(if ($ip) { ", or http://$($ip):$GatewayPort on other devices at home" })." }
     if ($up -and $Open -and -not $opened) { Start-Process "http://localhost:$GatewayPort/"; $opened = $true }
     $t0 = Get-Date
-    $p.WaitForExit()
+    if ($up -and $dockerUp -and -not $renewed) { $renewed = $true; try { $renewal = Start-Renewal } catch { Write-Log "renewal: $_" } }
+    while (-not $p.WaitForExit(3000)) { if ($renewal -and $renewal.HasExited) { $renewal = $null; try { Show-Renewal } catch { Write-Log "renewal: $_" } } }
     Remove-Item $ModelPid -ErrorAction SilentlyContinue
     if (Test-Path $Flag) { break }
     $ran = [int]((Get-Date) - $t0).TotalSeconds

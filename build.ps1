@@ -21,7 +21,10 @@ $csc = Join-Path $fw 'csc.exe'
 if (-not (Test-Path $csc)) { throw "The .NET Framework 4.8 C# compiler was not found at $csc." }
 $dist = Join-Path $root 'dist'
 $obj = Join-Path $root 'obj'
-Remove-Item $dist, $obj -Recurse -Force -ErrorAction SilentlyContinue
+foreach ($d in $dist, $obj) {
+    if (Test-Path $d) { Remove-Item $d -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $d) { throw "$d could not be emptied: close what is using it, so that no old file gets into a release." }
+}
 New-Item -ItemType Directory -Force $dist, $obj | Out-Null
 $brand = Join-Path $root 'server\app\static\brand'
 $shared = Join-Path $root 'shared\Release.cs'
@@ -39,7 +42,8 @@ function Set-AssemblyVersion([string]$file) {
 $src = Join-Path $root 'app\src'
 $wv2 = Join-Path $root 'app\lib\webview2-1.0.4370.26'
 foreach ($f in 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll') {
-    if ((Get-AuthenticodeSignature (Join-Path $wv2 $f)).Status -ne 'Valid') { throw "$f is not validly signed by Microsoft" }
+    $sig = Get-AuthenticodeSignature (Join-Path $wv2 $f)
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )O=Microsoft Corporation(,|$)') { throw "$f is not validly signed by Microsoft" }
 }
 $appSources = Get-ChildItem "$src\*.cs" | ForEach-Object { if ($_.Name -eq 'App.cs') { Set-AssemblyVersion $_.FullName } else { $_.FullName } }
 $appExe = Join-Path $dist "Reach-App-Setup-$Version.exe"

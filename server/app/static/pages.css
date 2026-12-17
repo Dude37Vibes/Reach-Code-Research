@@ -1,4 +1,4 @@
-/* Reach account pages (2026-12-13 theme): dark only, near-black, raised greys, hairlines, one blue accent, no images. */
+/* Reach account pages: dark only, near-black, raised greys, hairlines, one blue accent, no images. */
 :root { color-scheme: dark; --glow: #0A84FF; --amber: #FF9F0A; --fg: #F5F5F7; --muted: #98989D; --line: rgba(255, 255, 255, .08);
   --raise: #1C1C1E; --raise2: #2C2C2E; --font: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; }
 html { min-height: 100%; background: #0B0B0D; }
@@ -31,7 +31,6 @@ button:hover { background: #409CFF; }
 table { border-collapse: collapse; width: 100%; } td, th { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); } th { color: var(--muted); font-weight: 500; }
 pre { white-space: pre-wrap; word-break: break-word; background: #0B0B0D; border: 1px solid var(--line); padding: 14px 16px; border-radius: 14px; font: 13.5px/1.55 "Cascadia Mono", Consolas, ui-monospace, monospace; }
 section { margin-bottom: 18px; } small { color: var(--muted); }
-.running { color: var(--amber); }
 
 /* lists of projects, pages and memory items */
 ul.plist { list-style: none; padding: 0; margin: 8px 0 14px; display: grid; gap: 8px; }

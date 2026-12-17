@@ -32,7 +32,7 @@ namespace ReachCode
                         if (code.Trim().Length == 0) return ToolResult.Err("No code given.");
                         var r = Ask("run", Json.D("code", code, "title", Json.Str(a, "title", "")), 120, stopped);
                         var error = Json.Str(r, "error");
-                        var text = (error != null ? "The step failed, so the map is as it was before it:\n" + error + "\n" : "Done.\n") +
+                        var text = (error != null ? "The step failed. What Reach's own building functions did in it was taken back; what the step changed through bpy itself stays changed:\n" + error + "\n" : "Done.\n") +
                                    (Json.Str(r, "output", "").Length > 0 ? "Output:\n" + Json.Str(r, "output") + "\n" : "") + Describe(r);
                         return new ToolResult { Text = text, IsError = error != null };
                     }
@@ -175,7 +175,14 @@ namespace ReachCode
             var temp = Path.Combine(Paths.Dir(Path.Combine(Paths.Local, "maps")), map + ".new");
             try
             {
-                var r = Ask("export", Json.D("path", temp, "blend", Path.Combine(project, map + ".blend")), 300, stopped);
+                var blend = Path.Combine(project, map + ".blend");
+                string blendBackup = null;
+                if (File.Exists(blend))
+                {
+                    blendBackup = Path.Combine(Paths.Dir(Path.Combine(Paths.Local, "maps", "backups")), addon + "-" + map + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".blend");
+                    File.Copy(blend, blendBackup, true);
+                }
+                var r = Ask("export", Json.D("path", temp, "blend", blend), 300, stopped);
                 var dest = Path.Combine(Paths.Dir(Path.Combine(cs2, @"content\csgo_addons", addon, "maps")), map + ".vmap");
                 string backup = null;
                 if (File.Exists(dest))
@@ -186,7 +193,7 @@ namespace ReachCode
                 File.Copy(temp, dest, true);
                 var warn = Json.Arr(r, "warnings").Select(Convert.ToString).ToList();
                 return ToolResult.Ok("Wrote " + dest + " (" + Json.Int(r, "blocks", 0) + " blocks, " + Json.Int(r, "entities", 0) + " entities)." +
-                    (backup != null ? "\nThe map file that was there is kept as " + backup : "") + "\nBlender file: " + Json.Str(r, "blend") +
+                    (backup != null ? "\nThe map file that was there is kept as " + backup : "") + "\nBlender file: " + Json.Str(r, "blend") + (blendBackup != null ? "\nThe Blender file that was there is kept as " + blendBackup : "") +
                     (warn.Count > 0 ? "\nLook at these: " + string.Join("; ", warn) + "." : "") + "\nNext: map_compile. Hammer can also open the file.");
             }
             finally { try { File.Delete(temp); } catch { } }

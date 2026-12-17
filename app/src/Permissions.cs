@@ -17,11 +17,10 @@ namespace ReachCode
     /// <summary>Permission modes and rules: ask, accept edits, auto and plan.</summary>
     public static class Permissions
     {
-        public static readonly string[] Modes = { "ask", "acceptEdits", "plan", "auto", "bypass" };
 
         public static readonly HashSet<string> ReadTools = new HashSet<string> {
             "read_file", "list_dir", "glob", "grep", "search_project", "code_definition", "code_references", "code_problems", "view_image", "notebook_read", "notebook_add", "todo_write",
-            "ask_user", "exit_plan_mode", "command_output", "stop_command" };
+            "ask_user", "command_output", "stop_command" };
         public static readonly HashSet<string> EditTools = new HashSet<string> { "write_file", "edit_file", "multi_edit" };
         public static readonly HashSet<string> ComputerTools = new HashSet<string> {
             "computer_screenshot", "computer_click", "computer_type", "computer_key", "computer_scroll" };
@@ -45,7 +44,7 @@ namespace ReachCode
             new Regex(@"\b(winget|choco|scoop|msiexec)\b|\bUninstall-|\bStart-Process\b.*-Verb\s+RunAs", RegexOptions.IgnoreCase),
         };
 
-        /// <summary>2.0: commands that could delete, overwrite, send or change something important always ask.</summary>
+        /// <summary>Commands that could delete, overwrite, send or change something important always ask.</summary>
         public static bool IsRisky(string command) { foreach (var rx in Risky) if (rx.IsMatch(command ?? "")) return true; return false; }
         /// <summary>"Always allow" is offered only for commands on the reading list (they can still ask, for example in a folder with
         /// unusual Git settings). It counts for this chat, this exact text and this folder.</summary>
@@ -63,7 +62,7 @@ namespace ReachCode
             return "";
         }
 
-        internal static bool RuleMatches(string rule, string tool, string spec)
+        internal static bool RuleMatches(string rule, string tool, string spec, bool allows = false)
         {
             rule = (rule ?? "").Trim();
             if (rule.Length == 0) return false;
@@ -81,8 +80,16 @@ namespace ReachCode
             if (!names.Contains(tool)) return false;
             if (!m.Groups[2].Success || m.Groups[2].Value == "*" || m.Groups[2].Value.Length == 0) return true;
             var pattern = m.Groups[2].Value.Replace(":*", "*");
+            // "npm test*" allows more words after it, not a second command or a redirection
+            if (allows && tool == "run_command" && pattern.IndexOfAny(new[] { '*', '?' }) >= 0 && (spec ?? "").Any(c => "\r\n;&|<>$(){}@`".IndexOf(c) >= 0 && pattern.IndexOf(c) < 0)) return false;
             var rx = "^" + Regex.Escape(pattern).Replace(@"\*", ".*").Replace(@"\?", ".") + "$";
             return Regex.IsMatch(spec ?? "", rx, RegexOptions.IgnoreCase | RegexOptions.Singleline);
+        }
+
+        internal static bool RunByHook(string path, Settings settings)
+        {
+            var name = Path.GetFileName(path ?? "");
+            return name.Length > 0 && settings.Hooks.Any(h => h.Command.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0 || Regex.IsMatch(name, @"~\d"));
         }
 
         public static bool InsideAllowed(string path, string project, IEnumerable<string> extraDirs)
@@ -129,12 +136,15 @@ namespace ReachCode
             if (mode != "bypass")
             {
                 // Git starts programs named in its own folder, also from commands that only read.
-                if (EditTools.Contains(tool) && Regex.IsMatch(spec, @"\\(\.git|git~\d+)(\\|$)", RegexOptions.IgnoreCase))
+                if (EditTools.Contains(tool) && Regex.IsMatch(spec, @"\\(\.git|git~\d+|\.gitconfig|gitcon~\d+)(\\|$)|\\\.config\\git\\", RegexOptions.IgnoreCase))
                     return new Decision(Verdict.Ask, "This changes Git's own files. Git can start programs named there.");
+                // an approved hook runs whatever its script says at that moment
+                if (EditTools.Contains(tool) && RunByHook(spec, settings))
+                    return new Decision(Verdict.Ask, "One of your hooks may run this file.");
                 if (mode == "plan" && (tool == "run_command" || MapTools.Contains(tool)))
                     return new Decision(tool == "run_command" && ReadCommand.IsFree(args, project, settings) ? Verdict.Allow : Verdict.Ask, null);   // allow rules don't widen Plan mode
             }
-            foreach (var r in settings.Allow) if (RuleMatches(r, tool, spec)) return new Decision(Verdict.Allow, null);
+            foreach (var r in settings.Allow) if (RuleMatches(r, tool, spec, true)) return new Decision(Verdict.Allow, null);
             if (tool == "run_command" && sessionAllow.Contains(AlwaysKey(args, project))) return new Decision(Verdict.Allow, null);
 
             if (MapTools.Contains(tool)) return new Decision(Verdict.Ask, null);
@@ -171,32 +181,10 @@ namespace ReachCode
             }
         }
 
-        /// <summary>The rule an "always allow" click adds.</summary>
-        public static string SuggestRule(string tool, Dictionary<string, object> args, string project, bool broad)
-        {
-            if (tool == "run_command")
-            {
-                var cmd = Json.Str(args, "command", "").Trim();
-                if (!broad) return "run_command(" + cmd + ")";
-                var words = Regex.Split(cmd, @"\s+").Where(w => w.Length > 0).Take(2).ToArray();
-                var prefix = words.Length >= 2 && !words[1].StartsWith("-") && !words[1].Contains("\\") && !words[1].Contains("/") ? words[0] + " " + words[1] : (words.Length > 0 ? words[0] : "");
-                return "run_command(" + prefix + "*)";
-            }
-            if (EditTools.Contains(tool))
-            {
-                var path = Tools.Resolve(Json.Str(args, "path", ""), project);
-                var dir = Path.GetDirectoryName(path);
-                return broad ? "edit_file(" + dir + "\\*)" : "edit_file(" + path + ")";
-            }
-            if (ComputerTools.Contains(tool)) return "computer";
-            if (tool.StartsWith("mcp__") && broad) { var parts = tool.Split(new[] { "__" }, StringSplitOptions.None); if (parts.Length >= 3) return "mcp__" + parts[1]; }
-            return tool;
-        }
     }
 
     public class Settings
     {
-        public string DefaultMode = "ask";
         public List<string> Allow = new List<string>(), AskRules = new List<string>(), Deny = new List<string>(), AdditionalDirectories = new List<string>();
         public string Server;
         public string Broken;                                         // a settings file that is there but can't be read
@@ -205,7 +193,7 @@ namespace ReachCode
         public string ProjectKey;
         public bool SelfCheck = true;                                 // "selfCheck": false switches the automatic checks off
         public class Hook { public string Event, Matcher, Command, Source; }
-        public List<Hook> Hooks = new List<Hook>();                    // 2.1: none unless a settings file lists some
+        public List<Hook> Hooks = new List<Hook>();                    // none unless a settings file lists some
 
         public static string UserFile { get { return Path.Combine(Paths.Roaming, "settings.json"); } }
         public static string ProjectFile(string project) { return Path.Combine(project, ".reach", "settings.json"); }
@@ -246,7 +234,6 @@ namespace ReachCode
                 if (d == null) { if (File.Exists(f) && s.Broken == null) s.Broken = f; continue; }
                 if (own)
                 {
-                    s.DefaultMode = Json.Str(d, "defaultMode", s.DefaultMode);
                     s.Server = Json.Str(d, "server", s.Server);
                 }
                 s.SelfCheck = Json.Bool(d, "selfCheck", s.SelfCheck);
@@ -264,7 +251,6 @@ namespace ReachCode
                             if (!string.IsNullOrWhiteSpace(cmd)) s.Hooks.Add(new Hook { Event = ev, Matcher = Json.Str(o, "matcher", ""), Command = cmd, Source = f });
                         }
             }
-            if (!Permissions.Modes.Contains(s.DefaultMode)) s.DefaultMode = "ask";
             if (s.ProjectAllow.Count + s.ProjectDirectories.Count > 0)
             {
                 using (var sha = System.Security.Cryptography.SHA256.Create())
@@ -272,53 +258,6 @@ namespace ReachCode
                 if (Approved().Contains(s.ProjectKey)) s.UseProject();
             }
             return s;
-        }
-
-        /// <summary>Adds one value to a list in a settings file (used by "always allow" and the settings screen).</summary>
-        public static void AddTo(string file, string list, string value)
-        {
-            var d = ReadFile(file) ?? new Dictionary<string, object>();
-            var perms = Json.Sub(d, "permissions");
-            if (perms == null) { perms = new Dictionary<string, object>(); d["permissions"] = perms; }
-            var items = Json.Arr(perms, list).Select(x => Convert.ToString(x)).ToList();
-            if (!items.Contains(value)) items.Add(value);
-            perms[list] = items;
-            Directory.CreateDirectory(Path.GetDirectoryName(file));
-            File.WriteAllText(file, FormatJson(Json.Write(d)));
-        }
-
-        public static Dictionary<string, object> Raw(string file) { return ReadFile(file) ?? new Dictionary<string, object>(); }
-
-        public static void SaveRaw(string file, Dictionary<string, object> d)
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(file));
-            File.WriteAllText(file, FormatJson(Json.Write(d)));
-        }
-
-        public static string FormatJson(string json)
-        {
-            var sb = new System.Text.StringBuilder();
-            int indent = 0; bool quoted = false;
-            for (int i = 0; i < json.Length; i++)
-            {
-                var ch = json[i];
-                if (ch == '"')
-                {
-                    int bs = 0;
-                    for (int j = i - 1; j >= 0 && json[j] == '\\'; j--) bs++;
-                    if (bs % 2 == 0) quoted = !quoted;
-                }
-                if (quoted) { sb.Append(ch); continue; }
-                switch (ch)
-                {
-                    case '{': case '[': sb.Append(ch).Append('\n').Append(' ', (++indent) * 2); break;
-                    case '}': case ']': sb.Append('\n').Append(' ', (--indent) * 2).Append(ch); break;
-                    case ',': sb.Append(ch).Append('\n').Append(' ', indent * 2); break;
-                    case ':': sb.Append(": "); break;
-                    default: sb.Append(ch); break;
-                }
-            }
-            return sb.ToString();
         }
     }
 }

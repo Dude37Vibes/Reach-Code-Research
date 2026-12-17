@@ -171,7 +171,7 @@ namespace ReachCode
         static bool afterUpdate;
         static string updState = "", updVersion, updFile, updError;
         static DateTime updLastCheck = DateTime.MinValue;
-        static volatile bool updChecking, updApproved;
+        static volatile bool updChecking, updApproved, updOnce;
         static bool Installed { get { return string.Equals(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location), Paths.Install, StringComparison.OrdinalIgnoreCase); } }
         public static string UpdateState { get { return updState; } }
         public static string UpdateError { get { return updError; } }
@@ -185,18 +185,20 @@ namespace ReachCode
 
         static void UpdateTick()
         {
-            if (UpdateMode == "off") return;
+            if (UpdateMode == "off" && !updOnce) return;
             if (!updChecking && updState != "ready" && updState != "installing" && (DateTime.Now - updLastCheck).TotalHours >= 3)
             {
                 updLastCheck = DateTime.Now;
-                updChecking = true;
+                updChecking = true; updOnce = false;
                 ThreadPool.QueueUserWorkItem(_ => { try { CheckForUpdate(); } finally { updChecking = false; } });
             }
-            // never in the middle of a reply, also not between two of its tool calls; "Install now" only waits for the reply to end
-            if (updState == "ready" && (updApproved ? Code.IdleFor(TimeSpan.FromSeconds(15)) : UpdateMode == "auto" && Code.IdleFor(TimeSpan.FromMinutes(5)))) ApplyUpdate();
+            if (UpdateMode == "off") return;
+            // never in the middle of a reply, also not between two of its tool calls; "Install now" only waits for the reply to end. 90 seconds: a hidden page may get its timers only once a minute
+            if (updState == "ready" && (updApproved ? Code.IdleFor(TimeSpan.FromSeconds(90)) : UpdateMode == "auto" && Code.IdleFor(TimeSpan.FromMinutes(5)))) ApplyUpdate();
         }
 
-        public static void CheckNow() { updLastCheck = DateTime.MinValue; }
+        /// <summary>"Check now": one look at the latest release in any mode. With updates off it downloads nothing.</summary>
+        public static void CheckNow() { updLastCheck = DateTime.MinValue; updOnce = true; }
         /// <summary>"Install now" in ask-first mode.</summary>
         public static void ApproveUpdate() { updApproved = true; }
 
@@ -213,8 +215,9 @@ namespace ReachCode
                 var rel = ReachShared.Release.Latest();
                 try { Addons.FromRelease(rel, Version, UpdateMode == "auto"); } catch (Exception e) { Log.W("add-ons: " + e.Message); }
                 if (rel.App == null || ReachShared.Release.CompareVersions(rel.Version, Version) <= 0) { if (updState != "") SetUpd(""); return; }
+                if (updVersion != rel.Version) updApproved = false;      // the yes was for another version
                 updVersion = rel.Version;
-                if (!Installed) { SetUpd("available"); return; }   // portable copies are updated by hand
+                if (!Installed || UpdateMode == "off") { SetUpd("available"); return; }   // portable copies are updated by hand
                 SetUpd("downloading");
                 var dir = Paths.Dir(Path.Combine(Paths.Local, "update"));
                 var dest = Path.Combine(dir, "ReachApp-" + rel.Version + ".exe");
@@ -264,6 +267,7 @@ namespace ReachCode
             catch (Exception e)
             {
                 Log.W("update install: " + e.Message);
+                updApproved = false;
                 SetUpd("failed", "Could not install the update: " + e.Message);
                 updLastCheck = DateTime.Now;
             }
@@ -377,41 +381,6 @@ namespace ReachCode
             MessageBox.Show("Reach App was removed.", "Reach App");
             RemoveLater(Paths.Install);   // last: this program has to be closed for its own file to go
             return 0;
-        }
-
-        // ---------------- folder picker ----------------
-        static string PickFolder(string start)
-        {
-            string result = null;
-            var t = new Thread(() =>
-            {
-                using (var owner = new Form { TopMost = true, ShowInTaskbar = false, Width = 0, Height = 0, StartPosition = FormStartPosition.CenterScreen })
-                using (var dlg = new FolderBrowserDialog { Description = "Choose the project folder for Reach App", ShowNewFolderButton = true })
-                {
-                    if (!string.IsNullOrEmpty(start) && Directory.Exists(start)) dlg.SelectedPath = start;
-                    owner.Show();
-                    owner.Activate();
-                    if (dlg.ShowDialog(owner) == DialogResult.OK) result = dlg.SelectedPath;
-                }
-            });
-            t.SetApartmentState(ApartmentState.STA);
-            t.Start();
-            t.Join();
-            return result;
-        }
-
-        static List<string> Recent()
-        {
-            try { return Json.Arr(Json.Obj(File.ReadAllText(Path.Combine(Paths.Roaming, "recent.json"))), "projects").Select(x => Convert.ToString(x)).Where(Directory.Exists).ToList(); }
-            catch { return new List<string>(); }
-        }
-
-        static void AddRecent(string p)
-        {
-            var list = Recent();
-            list.RemoveAll(x => string.Equals(x, p, StringComparison.OrdinalIgnoreCase));
-            list.Insert(0, p);
-            File.WriteAllText(Path.Combine(Paths.Roaming, "recent.json"), Json.Write(Json.D("projects", list.Take(12).ToList())));
         }
 
         // ---------------- local pages and the tool service ----------------

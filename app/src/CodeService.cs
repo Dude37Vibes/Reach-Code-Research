@@ -19,13 +19,15 @@ namespace ReachCode
         {
             public string Id, Project, Mode = "ask";
             public int Turn;
+            public long Stops;                                               // goes up with each Stop in this chat
             public bool InstructionsGiven;
+            public string Thorough;                                          // the message Thorough was chosen for, until it starts (Attempts.cs)
             public Checkpoints Cp;
             public readonly SelfCheck Check = new SelfCheck();
             public List<string> Allow = new List<string>();                 // "always allow" in this chat (read-only commands)
             public List<Dictionary<string, object>> Changes = new List<Dictionary<string, object>>();
             public List<object> Todos = new List<object>();
-            public List<Dictionary<string, object>> Agents = new List<Dictionary<string, object>>();   // helper agents (2.1)
+            public List<Dictionary<string, object>> Agents = new List<Dictionary<string, object>>();   // helper agents
         }
 
         class Pending
@@ -33,7 +35,8 @@ namespace ReachCode
             public string Id, Chat, Tool;
             public Dictionary<string, object> Show;
             public bool CanAlways;
-            public string Answer;                                            // allow | always | deny
+            public string Answer;                                            // allow | always | deny; on Thorough's first card also normal
+            public bool Clicked;                                             // the user's own click, not Stop
             public readonly ManualResetEvent Done = new ManualResetEvent(false);
         }
 
@@ -42,12 +45,12 @@ namespace ReachCode
         readonly Dictionary<string, Pending> pending = new Dictionary<string, Pending>();
         string current = "new";
         int running;
-        long stopEpoch;
         string lastProject;
         static string ChatsFile { get { return Path.Combine(Paths.Roaming, "chats.json"); } }
 
         public CodeService()
         {
+            ThreadPool.QueueUserWorkItem(_ => Attempts.CleanUp());
             try
             {
                 var d = Json.Obj(File.ReadAllText(ChatsFile));
@@ -81,7 +84,7 @@ namespace ReachCode
                 Dictionary<string, object> m;
                 lock (chats) m = chats.Values.Where(c => c.Project != null || c.Mode != "ask" || c.Cp.Changes.Count > 0).ToDictionary(c => c.Id, c => (object)(c.Cp.Changes.Count == 0 ? Json.D("project", c.Project, "mode", c.Mode)
                     : Json.D("project", c.Project, "mode", c.Mode, "backups", c.Cp.SessionId, "turn", c.Turn)));
-                lock (saving) File.WriteAllText(ChatsFile, Json.Write(Json.D("last", lastProject, "chats", m)));
+                lock (saving) Text.Replace(ChatsFile, Json.Write(Json.D("last", lastProject, "chats", m)));
             }
             catch (Exception e) { Log.W("save chats: " + e.Message); }
         }
@@ -122,10 +125,10 @@ namespace ReachCode
             lock (chats)
             {
                 Chat n;
-                if (chats.TryGetValue("new", out n) && (n.Turn > 0 || n.Project != null))
+                if (chats.TryGetValue("new", out n) && n.Turn > 0)      // its first message was sent; before that, what was chosen stays with the new chat
                 {
                     chat.Project = n.Project; chat.Mode = n.Mode; chat.Turn = n.Turn; chat.Allow = n.Allow; chat.Todos = n.Todos;
-                    chat.InstructionsGiven = n.InstructionsGiven;
+                    chat.InstructionsGiven = n.InstructionsGiven; chat.Thorough = n.Thorough;
                     // the first message's file changes and their backups come along, so Changes, Undo and Rewind see them
                     chat.Cp = n.Cp; chat.Cp.Turn = n.Turn; Watch(chat);
                     lock (n.Changes) lock (chat.Changes) chat.Changes.InsertRange(0, n.Changes);
@@ -148,15 +151,33 @@ namespace ReachCode
         public bool IdleFor(TimeSpan t)
         {
             var now = DateTime.UtcNow.Ticks;
-            return !Busy && now - Interlocked.Read(ref lastUse) >= t.Ticks && now - Interlocked.Read(ref lastReply) >= t.Ticks;
+            return !Busy && !Addons.Working && now - Interlocked.Read(ref lastUse) >= t.Ticks && now - Interlocked.Read(ref lastReply) >= t.Ticks;
         }
 
         public bool Busy { get { lock (pending) return running > 0 || pending.Count > 0 || Tools.Background.Values.Any(b => !b.P.HasExited); } }
 
+        /// <summary>For work that begins now in this chat: true from the moment the user stops the chat.</summary>
+        static Func<bool> StopOf(Chat chat)
+        {
+            long at = Interlocked.Read(ref chat.Stops);
+            return () => Interlocked.Read(ref chat.Stops) != at;
+        }
+
+        /// <summary>Stops what this chat does: its tools, its waiting questions and its background commands. Other chats go on.</summary>
+        public void Stop(string id) { Stop(Open(id)); }
+        void Stop(Chat chat)
+        {
+            Interlocked.Increment(ref chat.Stops);
+            lock (pending) foreach (var p in pending.Values.Where(x => x.Chat == chat.Id)) p.Done.Set();   // no answer: counts as no
+            foreach (var b in Tools.Background.Values.Where(x => x.Chat == chat.Id).ToList()) Tools.StopCommand(Json.D("id", b.Id));
+        }
+
+        /// <summary>The app ends: everything, in every chat.</summary>
         public void StopAll()
         {
-            Interlocked.Increment(ref stopEpoch);
-            lock (pending) foreach (var p in pending.Values) { p.Answer = "deny"; p.Done.Set(); }
+            List<Chat> all;
+            lock (chats) all = chats.Values.ToList();
+            foreach (var c in all) Stop(c);
             foreach (var id in Tools.Background.Keys.ToList()) Tools.StopCommand(Json.D("id", id));
         }
 
@@ -177,14 +198,20 @@ namespace ReachCode
             {
                 case "/rc/context":
                     current = chat.Id;
-                    if (Json.Bool(b, "newTurn", false)) { Used(); chat.Turn++; chat.Cp.Turn = chat.Turn; if (chat.Cp.Changes.Count > 0) SaveChats(); }
+                    if (Json.Bool(b, "newTurn", false)) { Used(); chat.Thorough = Json.Bool(b, "thorough", false) ? Json.Str(b, "text") : null; chat.Turn++; chat.Cp.Turn = chat.Turn; if (chat.Cp.Changes.Count > 0) SaveChats(); }
                     return Response.JsonOf(State(chat));
                 case "/rc/state": return Response.JsonOf(State(chat));
+                case "/rc/thorough": SetThorough(b); return Response.JsonOf(State(chat));   // on or off, and its time limit
                 case "/rc/update":
                     {
                         // the Reach App's own updates: show the state; set the mode (auto, ask, off); install now; check now
                         var m = Json.Str(b, "mode");
-                        if (m != null) App.UpdateMode = m;
+                        if (m != null)
+                        {
+                            bool wasOff = App.UpdateMode == "off";
+                            App.UpdateMode = m;
+                            if (wasOff && m != "off") App.CheckNow();
+                        }
                         if (Json.Bool(b, "install", false)) App.ApproveUpdate();
                         if (Json.Bool(b, "check", false)) App.CheckNow();
                         return Response.JsonOf(Json.D("version", App.Version, "mode", App.UpdateMode, "state", App.UpdateState,
@@ -221,7 +248,8 @@ namespace ReachCode
                         if (p == null) return Response.JsonOf(Json.D("error", "That request is no longer waiting."), 404);
                         var a = Json.Str(b, "answer", "deny");
                         if (a == "always" && !p.CanAlways) a = "allow";
-                        p.Answer = a == "allow" || a == "always" ? a : "deny";
+                        p.Clicked = true;
+                        p.Answer = a == "allow" || a == "always" || (a == "normal" && p.Tool == "thorough") ? a : "deny";
                         p.Done.Set();
                         return Response.JsonOf(Json.D("ok", true));
                     }
@@ -237,11 +265,19 @@ namespace ReachCode
                         List<Dictionary<string, object>> list;
                         lock (chat.Changes) list = chat.Changes.Where(c => Json.Int(c, "turn", 0) >= turn && !Json.Bool(c, "undone", false)).ToList();
                         var firstPerFile = list.GroupBy(c => Json.Str(c, "path").ToLowerInvariant()).Select(g => g.First()).ToList();
-                        foreach (var c in firstPerFile) chat.Cp.Undo(Json.Str(c, "id"));
-                        return Response.JsonOf(Json.D("message", firstPerFile.Count == 0 ? "No file changes to put back." : "Put back " + firstPerFile.Count + " file(s) as they were before message " + turn + ".", "state", State(chat)));
+                        var kept = "";       // files the user changed too: where their version is
+                        int done = 0;
+                        foreach (var c in firstPerFile)
+                        {
+                            string own = "";
+                            try { chat.Cp.Undo(Json.Str(c, "id"), out own); done++; }
+                            catch (Exception e) { kept += "\n" + Json.Str(c, "path") + ": not put back: " + e.Message; }       // the other files go on
+                            if (own.Length > 0) kept += "\n" + Json.Str(c, "path") + ":" + own;
+                        }
+                        return Response.JsonOf(Json.D("message", firstPerFile.Count == 0 ? "No file changes to put back." : (done == 0 ? "Nothing was put back." : "Put back " + done + " file(s) as they were before message " + turn + ".") + kept, "state", State(chat)));
                     }
                 case "/rc/stop":
-                    StopAll();
+                    Stop(chat);
                     return Response.JsonOf(Json.D("ok", true));
                 case "/rc/commands":
                     return Response.JsonOf(Json.D("commands", Commands(chat.Project ?? lastProject), "project", chat.Project ?? lastProject));
@@ -264,7 +300,7 @@ namespace ReachCode
                 "time", Json.Str(x, "time"), "undone", Json.Bool(x, "undone", false), "created", !Json.Bool(x, "existed", true), "diff", x.ContainsKey("diff") ? x["diff"] : null)).ToList();
             return Json.D("chat", c.Id, "project", c.Project ?? lastProject, "projectChosen", c.Project != null, "mode", c.Mode, "modes", Modes, "turn", c.Turn,
                           "pending", p, "waitingElsewhere", others, "changes", ch, "todos", c.Todos, "running", running, "version", App.Version, "agents", AgentRows(c),
-                          "update", App.UpdateState, "updateError", App.UpdateError);
+                          "update", App.UpdateState, "updateError", App.UpdateError, "thorough", ThoroughState(c));
         }
 
         static List<object> AgentRows(Chat c)
@@ -371,13 +407,14 @@ namespace ReachCode
                 "inputSchema", Json.D("type", "object", "required", new[] { "query" }, "properties", Json.D(
                     "query", Json.D("type", "string"), "path", Json.D("type", "string", "description", "Folder to search (default: project)"),
                     "limit", Json.D("type", "integer", "description", "Default 15")))));
-            list.Add(TaskToolSpec());                                   // 2.1: the helper agent, last so the earlier tools keep their place
+            list.Add(TaskToolSpec());                                   // the helper agent, last so the earlier tools keep their place
             list.AddRange(Addons.ToolSpecs());                          // installed add-ons, after Reach's own
             toolList = list;
             return list;
         }
 
         // ---------------------------------------------------------------- one tool call
+        const string StoppedText = "The user pressed Stop, so this was not done.";
         /// <summary>id: the chat whose reply asked for this, or null (an older page) for the one on screen.</summary>
         ToolResult Call(string name, Dictionary<string, object> args, string id = null)
         {
@@ -398,7 +435,10 @@ namespace ReachCode
                 }
                 return todo;
             }
+            var whole = StartThorough(chat, name, args, project);            // null unless this message was sent with Thorough
+            if (whole != null) return whole;
             var tool = name;
+            var stopped = StopOf(chat);
             var settings = Settings.Load(project);
             var d = Permissions.Decide(tool, args, chat.Mode, project, settings, chat.Allow);
             var command = tool == "run_command" ? Json.Str(args, "command", "") : null;
@@ -408,21 +448,23 @@ namespace ReachCode
                 d = new Decision(Verdict.Allow, null);   // only the add-on's building functions: shown live and undone with Ctrl+Z
             if (chat.Mode == "plan" && d.V == Verdict.Ask && (tool == "run_command" || Permissions.MapTools.Contains(tool) || Permissions.EditTools.Contains(tool)))
                 d = new Decision(Verdict.Deny, "Plan mode is on: only reading and read-only commands. Present your plan to the user; they switch the mode to Ask or Accept edits when they agree.");
-            if (d.V == Verdict.Ask && settings.ProjectAllow.Count + settings.ProjectDirectories.Count > 0 && settings.Broken == null && ProjectRules(chat, settings, project))
+            if (d.V == Verdict.Ask && settings.ProjectAllow.Count + settings.ProjectDirectories.Count > 0 && settings.Broken == null && ProjectRules(chat, settings, project, stopped))
             {
                 d = Permissions.Decide(tool, args, chat.Mode, project, settings, chat.Allow);
                 if (d.V == Verdict.Allow && command != null && Permissions.IsRisky(command)) d = new Decision(Verdict.Ask, "This command could delete, overwrite, send or change something important, so it always asks.");
             }
+            if (stopped()) return ToolResult.Err(StoppedText);
             if (d.V == Verdict.Deny) return ToolResult.Err(d.Reason ?? "Not allowed.");
             if (d.V == Verdict.Ask)
             {
-                var answer = Ask(chat, tool, args, project, d.Reason);
+                var answer = Ask(chat, tool, args, project, d.Reason, stopped);
+                if (stopped()) return ToolResult.Err(StoppedText);
                 if (answer == "deny") return ToolResult.Err("The user said no to this. Don't try it again in another way; ask them what they would like instead.");
                 if (answer == "always" && command != null && Permissions.ReadOnlyCommand(command)) chat.Allow.Add(Permissions.AlwaysKey(args, project));
             }
-            long epoch = Interlocked.Read(ref stopEpoch);
             chat.Cp.Turn = chat.Turn;
-            var blocked = PreHooks(chat, settings, tool, args, project);
+            var blocked = PreHooks(chat, settings, tool, args, project, stopped);
+            if (stopped()) return ToolResult.Err(StoppedText);      // also when a hook was waiting for an answer or cut off
             if (blocked != null) return blocked;
             ToolResult r;
             switch (tool)
@@ -433,20 +475,20 @@ namespace ReachCode
                 case "multi_edit": r = MultiEdit(args, project, chat.Cp); break;
                 case "list_dir": r = Tools.ListDir(args, project); break;
                 case "glob": r = Tools.Glob(args, project); break;
-                case "grep": r = Tools.Grep(args, project); if (Addons.Active(CodeNav.Id)) CodeNav.AddTo(args, r, project, () => Interlocked.Read(ref stopEpoch) != epoch); break;
+                case "grep": r = Tools.Grep(args, project); if (Addons.Active(CodeNav.Id)) CodeNav.AddTo(args, r, project, stopped); break;
                 case "search_project": r = Search.Run(args, project, Search.Near); break;
                 case "run_command":
                     {
-                        r = Tools.RunCommand(args, project, () => Interlocked.Read(ref stopEpoch) != epoch, null);
+                        r = Tools.RunCommand(args, project, stopped, null, chat.Id);
                         break;
                     }
                 case "command_output": r = Tools.CommandOutput(args); break;
                 case "stop_command": r = Tools.StopCommand(args); break;
-                case "task": r = RunTask(chat, args, project, epoch); break;
+                case "task": r = RunTask(chat, args, project, stopped); break;
                 case "code_definition": case "code_references": case "code_problems":
-                    r = CodeNav.Call(tool, args, project, () => Interlocked.Read(ref stopEpoch) != epoch); break;
+                    r = CodeNav.Call(tool, args, project, stopped); break;
                 case "map_start": case "map_run": case "map_view": case "map_export": case "map_compile":
-                    r = MapBuilder.Call(tool, args, project, () => Interlocked.Read(ref stopEpoch) != epoch); break;
+                    r = MapBuilder.Call(tool, args, project, stopped); break;
                 default: return ToolResult.Err("Unknown tool: " + tool);
             }
             if (r.Display != null && Json.Str(r.Display, "kind") == "diff")
@@ -458,7 +500,7 @@ namespace ReachCode
                 }
             }
             if (settings.SelfCheck) chat.Check.After(tool, args, project, r);
-            PostHooks(chat, settings, tool, args, project, r);
+            PostHooks(chat, settings, tool, args, project, r, stopped);
             if (!chat.InstructionsGiven)
             {
                 chat.InstructionsGiven = true;
@@ -469,19 +511,19 @@ namespace ReachCode
         }
 
         /// <summary>The project's own settings file wants to allow things. Shown once, with everything it would allow; "no" counts until the app restarts.</summary>
-        bool ProjectRules(Chat chat, Settings settings, string project)
+        bool ProjectRules(Chat chat, Settings settings, string project, Func<bool> stopped)
         {
             lock (hooksDenied) if (hooksDenied.Contains(settings.ProjectKey)) return false;
             var p = new Pending { Id = "p" + Text.RandomId(6), Chat = chat.Id, Tool = "project settings" };
             p.Show = Json.D("kind", "tool", "tool", "this project's own rules", "args", Json.D("file", Settings.ProjectFile(project), "allow without asking", settings.ProjectAllow, "extra folders", settings.ProjectDirectories),
                 "reason", "This project's own settings file wants to allow the following without asking. Say yes only if you trust where the project comes from.");
-            var answer = WaitFor(p);
+            var answer = WaitFor(p, stopped);
             if (answer == "allow" || answer == "always") { settings.ApproveProject(); return true; }
-            lock (hooksDenied) hooksDenied.Add(settings.ProjectKey);
+            if (p.Clicked) lock (hooksDenied) hooksDenied.Add(settings.ProjectKey);
             return false;
         }
 
-        string Ask(Chat chat, string tool, Dictionary<string, object> args, string project, string reason)
+        string Ask(Chat chat, string tool, Dictionary<string, object> args, string project, string reason, Func<bool> stopped)
         {
             var p = new Pending { Id = "p" + Text.RandomId(6), Chat = chat.Id, Tool = tool };
             var path = Permissions.EditTools.Contains(tool) ? Tools.Resolve(Json.Str(args, "path", ""), project) : null;
@@ -496,7 +538,7 @@ namespace ReachCode
             else if (tool == "write_file")
             {
                 string old = "";
-                try { if (File.Exists(path)) old = File.ReadAllText(path); } catch { }
+                try { if (File.Exists(path)) old = Text.Read(path); } catch { }
                 p.Show = Json.D("kind", "diff", "path", path, "old", Text.Cap(old, 40000), "new", Text.Cap(Json.Str(args, "content", ""), 40000), "created", !File.Exists(path), "reason", reason);
             }
             else if (tool == "edit_file")
@@ -505,18 +547,17 @@ namespace ReachCode
                 p.Show = Json.D("kind", "edits", "path", path, "edits", Json.Arr(args, "edits"), "reason", reason);
             else
                 p.Show = Json.D("kind", "tool", "tool", tool, "args", args, "reason", reason);
-            return WaitFor(p);
+            return WaitFor(p, stopped);
         }
 
         /// <summary>Shows a card in the chat and waits for the user's click; Stop answers no at once.</summary>
-        string WaitFor(Pending p)
+        string WaitFor(Pending p, Func<bool> stopped)
         {
             lock (pending) pending[p.Id] = p;
             try
             {
-                long epoch = Interlocked.Read(ref stopEpoch);
                 // waits for the user's click; Stop answers no at once
-                while (!p.Done.WaitOne(500)) if (Interlocked.Read(ref stopEpoch) != epoch) return "deny";
+                while (!p.Done.WaitOne(500)) if (stopped()) return "deny";
                 return p.Answer ?? "deny";
             }
             finally { lock (pending) pending.Remove(p.Id); }
@@ -530,7 +571,7 @@ namespace ReachCode
         }
 
         /// <summary>Several replacements in one file, all or nothing, one checkpoint.</summary>
-        static ToolResult MultiEdit(Dictionary<string, object> a, string project, Checkpoints cp)
+        internal static ToolResult MultiEdit(Dictionary<string, object> a, string project, Checkpoints cp)
         {
             var path = Tools.Resolve(Json.Str(a, "path"), project);
             if (!File.Exists(path)) return ToolResult.Err("No such file: " + path + ". Use write_file to create a new file.");
@@ -556,10 +597,11 @@ namespace ReachCode
                 if (c > 1 && !all) return ToolResult.Err("Edit " + (i + 1) + ": old_text appears " + c + " times. Add more surrounding text to make it unique, or set replace_all. Nothing was changed.");
                 text = all ? text.Replace(o, n) : ReplaceFirst(text, o, n);
             }
+            Text.CheckHolds(path, text, enc);
             cp.Before(path);
-            Text.WriteText(path, text, enc);
+            var changed = Text.WriteText(path, text, enc);
             cp.After(path);
-            var r = ToolResult.Ok("Made " + edits.Count + " edit(s) in " + path + ".");
+            var r = ToolResult.Ok("Made " + edits.Count + " edit(s) in " + path + "." + changed);
             r.Display = Json.D("kind", "diff", "path", path, "old", Text.Cap(original, 150000), "new", Text.Cap(text, 150000));
             return r;
         }

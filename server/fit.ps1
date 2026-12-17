@@ -22,12 +22,14 @@ function Get-Hardware {
     return $hw
 }
 
+function Reset-Estimates { $script:FitCache = @{}; $script:FitGood = 0; $script:FitSlow = 0 }
+
 function Get-Estimate($m, [int]$ngl, [int]$moe, [int]$ubatch) {
     # $m: Fit (llama-fit-params.exe), Model, Mmproj, Context. Returns MiB needed on the card and in system memory, or $null.
     $key = "$ngl/$moe/$ubatch"
     if ($script:FitCache.ContainsKey($key)) { return $script:FitCache[$key] }
     $r = $null
-    if (Test-Path $m.Fit) {
+    if ((Test-Path $m.Fit) -and $script:FitSlow -lt 2) {          # two that took over a minute: the others would too
         $psi = New-Object Diagnostics.ProcessStartInfo $m.Fit
         $psi.Arguments = "-m `"$($m.Model)`" -c $($m.Context) -np 1 -ngl $ngl --n-cpu-moe $moe -b 2048 -ub $ubatch -ctk q8_0 -ctv q8_0 -fit off -fitp on"
         $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
@@ -47,9 +49,10 @@ function Get-Estimate($m, [int]$ngl, [int]$moe, [int]$ubatch) {
                     $r = [pscustomobject]@{ Gpu = $gpu; Ram = $ram }
                 }
             }
-            elseif (-not $p.HasExited) { $p.Kill() }
+            elseif (-not $p.HasExited) { $script:FitSlow++; $p.Kill() }
         } catch { $r = $null }
     }
+    if ($null -ne $r) { $script:FitGood++ }
     $script:FitCache[$key] = $r
     return $r
 }
@@ -70,7 +73,7 @@ function Get-TableFit($m, [int]$budget) {
 }
 
 function Find-Fit($hw, $m, [int]$margin, [switch]$CpuOnly) {
-    $script:FitCache = @{}
+    Reset-Estimates
     $ramMargin = 2048
     $budget = $hw.VramFree - $margin
     $fit = $null
@@ -94,7 +97,8 @@ function Find-Fit($hw, $m, [int]$margin, [switch]$CpuOnly) {
                 while ($lo -lt $hi) { $mid = [int][math]::Ceiling(($lo + $hi) / 2); if (Test-Fits (Get-Estimate $m $mid 999 512) $budget) { $lo = $mid } else { $hi = $mid - 1 } }
                 if ($lo -gt 0) { $fit = New-Fit $lo 999 512 (Get-Estimate $m $lo 999 512) "only $lo layers fit on the graphics card" }
             }
-            if ($fit -and $null -eq $fit.GpuNeed) { $fit = Get-TableFit $m $budget }
+            # nothing found because the estimates stopped coming, not because the card is too small
+            if (($fit -and $null -eq $fit.GpuNeed) -or (-not $fit -and ($script:FitGood -le 1 -or $script:FitSlow -ge 2))) { $fit = Get-TableFit $m $budget }
         }
     }
     if (-not $fit) {
@@ -116,7 +120,7 @@ function Find-Fit($hw, $m, [int]$margin, [switch]$CpuOnly) {
 
 function Test-ManualFit($hw, $m, [int]$margin, [int]$ngl, [int]$moe, [int]$ubatch, [bool]$mlock) {
     # fit = manual in server.ini: the user's own values, used as written, with a warning when they look too big
-    $script:FitCache = @{}
+    Reset-Estimates
     $est = Get-Estimate $m $ngl $moe $ubatch
     if ($null -eq $est) { $est = [pscustomobject]@{ Gpu = 0; Ram = 0 } }
     $fit = New-Fit $ngl $moe $ubatch $est 'your own values from server.ini (fit = manual)'

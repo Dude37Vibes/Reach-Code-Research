@@ -9,7 +9,7 @@ Layout:  <data>\\notebook\\<user>\\<chat>\\
 Shared notebooks anyone can continue from live in <data>\\notebook\\_shared\\<id>\\.
 """
 import paths  # noqa: E402
-import hashlib, json, os, re, shutil, sqlite3, threading, time
+import hashlib, json, msvcrt, os, re, shutil, sqlite3, threading, time, unicodedata
 import uuid
 
 ROOT = os.environ.get("REACH_NOTEBOOK_ROOT") or paths.NOTEBOOK
@@ -27,7 +27,51 @@ SECTIONS = [
     ("note", "Notes"),
 ]
 SECTION_KEYS = [k for k, _ in SECTIONS]
-_lock = threading.RLock()
+
+
+class SharedLock:
+    """Held by one of Reach's programs at a time: the gateway and the tool servers change the same files. Inside one program
+    it also holds between threads, and the same thread may take it again."""
+
+    def __init__(self, name):
+        self.name, self.own, self.depth, self.file = name, threading.RLock(), 0, None
+
+    def __enter__(self):
+        self.own.acquire()
+        try:
+            if not self.depth:
+                folder = os.path.join(paths.DATA, "locks")
+                os.makedirs(folder, exist_ok=True)
+                f = open(os.path.join(folder, self.name), "a+b")
+                until = time.time() + 20
+                while True:
+                    try:
+                        f.seek(0)
+                        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.time() > until:
+                            f.close()
+                            raise OSError("Another part of Reach is still saving. Try again in a moment.") from None
+                        time.sleep(.01)
+                self.file = f
+            self.depth += 1
+        except BaseException:
+            self.own.release()
+            raise
+        return self
+
+    def __exit__(self, *a):
+        self.depth -= 1
+        try:
+            if not self.depth:
+                self.file.close()       # this also ends the lock
+                self.file = None
+        finally:
+            self.own.release()
+
+
+_lock = SharedLock("notebooks")
 
 
 def safe_id(text, default="unsorted"):
@@ -46,16 +90,17 @@ def shared_dir(nb_id):
 def ensure(path, name=None, chat=None):
     os.makedirs(os.path.join(path, "files"), exist_ok=True)
     meta_path = os.path.join(path, "meta.json")
+    renamed = lambda m: name and m.get("name") != name and not m.get("name_locked")  # noqa: E731
     meta = read_json(meta_path, {})
-    changed = False
-    if not meta:
-        meta = {"name": name or "Untitled chat", "chat": chat, "created": now()}
-        changed = True
-    elif name and meta.get("name") != name and not meta.get("name_locked"):
-        meta["name"] = name
-        changed = True
-    if changed:
-        write_json(meta_path, meta)
+    if meta and not renamed(meta):
+        return meta
+    with _lock:      # read again: other parts of Reach write in this file too
+        meta = read_json(meta_path, {})
+        if not meta:
+            write_json(meta_path, meta := {"name": name or "Untitled chat", "chat": chat, "created": now()})
+        elif renamed(meta):
+            meta["name"] = name
+            write_json(meta_path, meta)
     return meta
 
 
@@ -117,17 +162,29 @@ def start_over(path, default):
         return default
 
 
-def write_json(path, data):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-    for wait in (.02, .05, .1, .2, 0):
+def _write_all(path, text):
+    """Whole or not at all, under a temporary name of its own, so two writers can't mix."""
+    tmp = f"{path}.{os.getpid()}-{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        for wait in (.02, .05, .1, .2, 0):
+            try:
+                return os.replace(tmp, path)
+            except PermissionError:     # Windows: another part of Reach is reading the file at this very moment
+                if not wait:
+                    raise
+                time.sleep(wait)
+    except BaseException:
         try:
-            return os.replace(tmp, path)
-        except PermissionError:         # Windows: another part of Reach is reading the file at this very moment
-            if not wait:
-                raise
-            time.sleep(wait)
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def write_json(path, data):
+    _write_all(path, json.dumps(data, ensure_ascii=False, indent=1))
 
 
 def read_jsonl(path):
@@ -149,11 +206,15 @@ def append_jsonl(path, record):
 
 
 def write_jsonl(path, records):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        for r in records:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+    """Call with _lock held. Lines that can't be read (a power cut) aren't among the records: they stay in the file, at its end."""
+    damaged = []
+    for line in (_read_all(path) or "").split("\n"):
+        try:
+            if line.strip():
+                json.loads(line)
+        except ValueError:
+            damaged.append(line.strip() + "\n")
+    _write_all(path, "".join([json.dumps(r, ensure_ascii=False) + "\n" for r in records] + damaged))
 
 
 # ---------- entries ----------
@@ -263,12 +324,17 @@ def log_opened(path, tool, url, failed=False):
     append_jsonl(os.path.join(path, "opened.jsonl"), {"time": now(), "tool": tool, "url": url, **({"failed": True} if failed else {})})
 
 
-_word = re.compile(r"[a-z0-9]+")
+_word = re.compile(r"[^\W_]+")      # letters and digits of any alphabet
 _stop = set("the a an of and or in on for to with by from is are was it this that at as".split())
 
 
 def tokens(text):
-    return {w for w in _word.findall((text or "").lower()) if w not in _stop and len(w) > 1}
+    return {w for w in words(text) if w not in _stop}
+
+
+def words(text):
+    """The words of a text; single letters don't count, single signs of other scripts do."""
+    return [w for w in _word.findall((text or "").lower()) if len(w) > 1 or ord(w) > 0x2E80]
 
 
 def norm_url(url):
@@ -284,11 +350,12 @@ def check_searched(path, query=None, url=None, limit=8):
         q = tokens(query)
         scored = []
         for i, s in enumerate(log):
-            t = tokens(s.get("query"))
-            if not q or not t:
+            if (s.get("query") or "").strip().lower() == query.strip().lower():
+                scored.append((1.0, i, s))
                 continue
-            score = len(q & t) / len(q | t)
-            if score >= 0.35 or s.get("query", "").strip().lower() == query.strip().lower():
+            t = tokens(s.get("query"))
+            score = len(q & t) / len(q | t) if q and t else 0
+            if score >= 0.35:
                 scored.append((score, i, s))
         scored.sort(key=lambda x: -x[0])
         if scored:
@@ -321,11 +388,29 @@ def check_searched(path, query=None, url=None, limit=8):
 # ---------- files ----------
 
 def safe_name(name):
-    name = os.path.basename(str(name or "").replace("\\", "/"))
-    name = re.sub(r"[^A-Za-z0-9 ._()-]+", "-", name).strip(" .")
+    """A name Windows accepts, as close to the given one as possible: only what Windows forbids and unseen signs are replaced.
+    A long name is cut before its ending."""
+    name = os.path.basename(str(name or "").replace("\\", "/")).encode("utf-8", "ignore").decode("utf-8")
+    name = unicodedata.normalize("NFC", name)
+    name = re.sub("[<>:\"/\\\\|?*\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]+", "-", name).strip(" .")
     if not name:
         raise ValueError("Give a file name, for example outline.md")
-    return name[:120]
+    if re.match(r"(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)", name, re.I):     # Windows keeps these for devices
+        name = "_" + name
+    stem, ext = os.path.splitext(name)
+    if len(ext) > 16:
+        stem, ext = name, ""
+    return stem[:120 - len(ext)].rstrip(" .") + ext
+
+
+def stored(folder, name):
+    """Where a file with this name is in the folder: versions before 1.6.9 also replaced letters outside a-z in names."""
+    fp = os.path.join(folder, safe_name(name))
+    if not os.path.isfile(fp):
+        old = re.sub(r"[^A-Za-z0-9 ._()-]+", "-", os.path.basename(str(name or "").replace("\\", "/"))).strip(" .")[:120]
+        if old and os.path.isfile(os.path.join(folder, old)):
+            return os.path.join(folder, old)
+    return fp
 
 
 def list_files(path):
@@ -408,7 +493,7 @@ def own_notebook(user, chat):
 
 def delete_notebook(user, chat):
     """Deletes a chat's own notebook with its files and everything the searches kept of it. True when it is gone.
-    It is moved away first, so a file that is in use leaves the whole notebook as it was."""
+    It is moved away first, so a file that is in use leaves the whole notebook as it was; so does a search index that is busy."""
     import meaning
     path = own_notebook(user, chat)
     if not path:
@@ -419,14 +504,22 @@ def delete_notebook(user, chat):
             texts = [c for (body,) in db.execute("select body from docs where book=?", (path,)).fetchall() for c in meaning.chunks(body)]
             os.makedirs(os.path.join(ROOT, DELETED), exist_ok=True)
             away = os.path.join(ROOT, DELETED, uuid.uuid4().hex)
-            os.rename(path, away)
             db.execute("pragma secure_delete=on")
-            forget(db, path)
-            db.execute("insert into docs(docs) values('optimize')")   # or the words stay in the index's old parts
-            db.commit()
+            db.execute("begin immediate")      # raises when another part of Reach is writing, before anything is moved
+            os.rename(path, away)
+            try:
+                forget(db, path)
+                db.execute("insert into docs(docs) values('optimize')")   # or the words stay in the index's old parts
+                db.commit()
+            except sqlite3.Error:
+                os.rename(away, path)
+                raise
         finally:
             db.close()
-    meaning.forget(texts)
+    try:
+        meaning.forget(texts)
+    except (OSError, ValueError, sqlite3.Error) as e:      # the notebook is gone all the same
+        print("search by meaning: what it kept of a deleted notebook goes later:", type(e).__name__, e, flush=True)
     shutil.rmtree(away, ignore_errors=True)   # what another program holds now goes with the next daily cleaning
     return True
 
@@ -438,6 +531,14 @@ def empty_deleted():
 def is_private(path):
     """A notebook imported from a .reachnb file belongs to its own chat only."""
     return bool(read_json(os.path.join(path, "meta.json"), {}).get("private_to_chat"))
+
+
+def _count(read, path):
+    """For lists: one notebook that can't be read must not hide the others."""
+    try:
+        return len(read(path))
+    except (OSError, ValueError):
+        return 0
 
 
 def list_notebooks(user, include_shared=True, here=None, hide_private=False):
@@ -461,7 +562,7 @@ def list_notebooks(user, include_shared=True, here=None, hide_private=False):
             ent = os.path.join(p, "entries.jsonl")
             mtime = os.path.getmtime(ent) if os.path.exists(ent) else os.path.getmtime(p)
             out.append({"id": n, "name": meta.get("name", n), "shared": shared, "path": p,
-                        "entries": len(entries(p)), "searches": len(searches(p)),
+                        "entries": _count(entries, p), "searches": _count(searches, p),
                         "modified": time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)), "mtime": mtime})
     out.sort(key=lambda x: -x["mtime"])
     return out
@@ -477,12 +578,43 @@ def find_notebook(user, ref, exclude=None):
     return matches[0] if len(matches) == 1 else (matches if matches else None)
 
 
+def _text(v):
+    """Any value as text that can be stored (without half an emoji)."""
+    return "" if v is None else str(v).encode("utf-8", "replace").decode("utf-8")
+
+
+def _as_text(rec, *names):
+    """A line of a notebook with these fields as text. A notebook file that someone made can hold anything."""
+    return {**rec, **{n: _text(rec.get(n)) for n in names}}
+
+
+def _clean_entries(recs):
+    out = []
+    for e in recs:
+        if isinstance(e, dict) and e.get("text"):
+            e = _as_text(e, "id", "section", "text", *(["link"] if "link" in e else []))
+            out.append({**e, "section": e["section"] if e["section"] in SECTION_KEYS else "note"})
+    return out
+
+
+def _clean_log(fname, recs):
+    recs = [r for r in recs if isinstance(r, dict)]
+    if fname != "searches.jsonl":
+        return [_as_text(r, "time", "tool", "url") for r in recs]
+    return [{**_as_text(r, "time", "engine", "query"), "results": [_as_text(x, "title", "link") for x in _results(r)]} for r in recs]
+
+
+def _results(search):
+    r = search.get("results")
+    return [x for x in r if isinstance(x, dict)] if isinstance(r, list) else []
+
+
 def continue_from(src, dst):
     """Copy the source notebook's entries, logs and files into the destination notebook."""
     import shutil
     with _lock:
-        src_entries = entries(src)
-        dst_entries = entries(dst)
+        src_entries = _clean_entries(entries(src))
+        dst_entries = _clean_entries(entries(dst))
         have = {(e["section"], e["text"]) for e in dst_entries}
         added = 0
         for e in src_entries:
@@ -492,14 +624,14 @@ def continue_from(src, dst):
         # renumber ids that collide
         seen = set()
         for e in dst_entries:
-            if e["id"] in seen:
-                prefix = e["id"][0]
-                n = 1 + max(int(x[1:]) for x in seen if x[0] == prefix and x[1:].isdigit())
+            if not e["id"] or e["id"] in seen:
+                prefix = e["id"][:1] or "M"
+                n = 1 + max([int(x[1:]) for x in seen if x[0] == prefix and x[1:].isdecimal()] or [0])
                 e["id"] = f"{prefix}{n}"
             seen.add(e["id"])
         write_jsonl(os.path.join(dst, "entries.jsonl"), dst_entries)
         for fname in ("searches.jsonl", "opened.jsonl"):
-            recs = read_jsonl(os.path.join(src, fname))
+            recs = _clean_log(fname, read_jsonl(os.path.join(src, fname)))
             if recs:
                 with open(os.path.join(dst, fname), "a", encoding="utf-8") as f:
                     for r in recs:
@@ -639,15 +771,22 @@ def reindex(user):
         row = db.execute("select stamp from stamps2 where book=?", (key,)).fetchone()
         if row and row[0] == stamp:
             continue
+        try:
+            noted, searched = entries(key), searches(key)
+        except (OSError, ValueError):      # it keeps what the index has of it, and is tried again next time
+            continue
         db.execute("delete from docs where book=?", (key,))
         own = SHARED if b["shared"] else owner
         name = b["name"]
-        for e in entries(key):
-            db.execute("insert into docs values(?,?,?,?,?)", (own, key, e["section"], e["id"],
-                                                              f"{name}: {e['text']} {e.get('link', '')}"))
-        for s in searches(key):
-            body = s.get("query", "") + " " + " ".join(f"{r.get('title', '')} {r.get('link', '')}" for r in s.get("results", []))
-            db.execute("insert into docs values(?,?,?,?,?)", (own, key, "search", s.get("query", "")[:200], body))
+        for e in noted:       # a notebook from a file can hold anything: one odd line must not stop the others
+            if isinstance(e, dict):
+                db.execute("insert into docs values(?,?,?,?,?)", (own, key, _text(e.get("section")), _text(e.get("id")),
+                                                                  _text(f"{name}: {e.get('text', '')} {e.get('link', '')}")))
+        for s in searched:
+            if isinstance(s, dict):
+                query = _text(s.get("query"))
+                body = _text(query + " " + " ".join(f"{r.get('title', '')} {r.get('link', '')}" for r in _results(s)))
+                db.execute("insert into docs values(?,?,?,?,?)", (own, key, "search", query[:200], body))
         for f in list_files(key):
             if f["name"].lower().endswith((".md", ".txt", ".json", ".csv", ".html")):
                 try:
@@ -692,18 +831,28 @@ def search_meaning(user, query, rank, limit=15, here=None):
     return out
 
 
+def _around(text, word):
+    at = max(0, text.lower().find(word) - 60)
+    return ("… " if at else "") + " ".join(text[at:at + 180].split()) + (" …" if at + 180 < len(text) else "")
+
+
 def search_all(user, query, limit=15, here=None):
     """Search the account's own notebooks. Shared notebooks, and notebooks private to another chat, are left out."""
     db = reindex(user)
     owner = safe_id(user, "local")
-    words = [w for w in _word.findall(query.lower()) if len(w) > 1]
-    if not words:
+    asked = words(query)
+    if not asked:
         return []
-    match = " OR ".join(f'"{w}"' for w in words)
+    match = " OR ".join(f'"{w}"' for w in asked)
     rows = db.execute(
         "select book, kind, ref, snippet(docs, 4, '[', ']', ' … ', 18), bm25(docs) as rank "
         "from docs where docs match ? and owner = ? order by rank limit ?",
         (match, owner, limit * 5)).fetchall()
+    if not rows:            # scripts written without spaces: the index holds whole phrases, so look inside them
+        like = ["%" + re.sub(r"([\\%_])", r"\\\1", w) + "%" for w in asked]
+        rows = [(b, k, r, _around(text, asked[0]), 0) for b, k, r, text in db.execute(
+            "select book, kind, ref, body from docs where owner = ?" + " and body like ? escape '\\'" * len(like) + " limit ?",
+            (owner, *like, limit * 5))]
     out = []
     for book, kind, ref, snip, _ in rows:
         meta = glance(os.path.join(book, "meta.json"), {"private_to_chat": True})

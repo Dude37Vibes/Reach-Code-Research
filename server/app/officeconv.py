@@ -2,7 +2,7 @@
 
     to_markdown(data: bytes, name: str) -> str      raises ConvertError with a plain-language message
 """
-import csv, datetime, io, posixpath, re, zipfile
+import csv, datetime, io, posixpath, re, zipfile, zlib
 import xml.etree.ElementTree as ET
 
 MAX_CHARS = 120_000
@@ -40,8 +40,13 @@ def to_markdown(data, name):
     fn = {".docx": _docx, ".docm": _docx, ".xlsx": _xlsx, ".xlsm": _xlsx, ".pptx": _pptx, ".pptm": _pptx}.get(ext)
     if not fn:
         raise ConvertError("Only .docx, .xlsx, .csv and .pptx files can be converted.")
+    main = {"d": "word/document.xml", "x": "xl/workbook.xml", "p": "ppt/presentation.xml"}[ext[1]]
     try:
+        if b"purl.oclc.org/ooxml" in z.read(main)[:20000]:
+            raise ConvertError(f"This file is saved as \"Strict Open XML\", which Reach can't read. Open it, choose Save As and the ordinary {ext} type, then attach that.")
         return _clip(fn(z), name)
+    except (zipfile.BadZipFile, zlib.error, EOFError, AttributeError, IndexError, TypeError, ValueError, OverflowError, RuntimeError, NotImplementedError):
+        raise ConvertError("This file is damaged (its contents could not be read).")
     except KeyError as e:
         raise ConvertError(f"This file is missing a part ({e}); it may be damaged.")
     except ET.ParseError:
@@ -165,7 +170,7 @@ def _xlsx(z):
     shared = []
     if "xl/sharedStrings.xml" in z.namelist():
         for si in _xml(z, "xl/sharedStrings.xml"):
-            shared.append("".join(t.text or "" for t in si.iter(S + "t")))
+            shared.append(_stext(si))
     date_styles = _date_styles(z)
     date1904 = any((e.get("date1904") in ("1", "true")) for e in wb.iter(S + "workbookPr"))
     out = []
@@ -181,22 +186,30 @@ def _xlsx(z):
     return "\n\n".join(out) or "(This workbook has no visible sheets.)"
 
 
+def _stext(el):
+    """The text of a cell, without the reading that Japanese Excel keeps beside it (rPh)."""
+    return "".join(t.text or "" for part in el if part.tag != S + "rPh" for t in part.iter(S + "t"))
+
+
 def _date_styles(z):
+    """style number -> date, time (no day in it) or hours (a total that can go past 24)."""
     if "xl/styles.xml" not in z.namelist():
-        return set()
+        return {}
     st = _xml(z, "xl/styles.xml")
     custom = {}
     nf = st.find(S + "numFmts")
     for f in (nf if nf is not None else []):
-        code = re.sub(r'"[^"]*"|\[[^\]]*\]', "", f.get("formatCode", "")).lower()
-        if re.search(r"[dmy]", code) and not re.fullmatch(r"[#0.,%\s]*", code):
-            custom[int(f.get("numFmtId"))] = True
+        code = re.sub(r'"[^"]*"|\\.', "", f.get("formatCode", "")).lower()
+        total = re.search(r"\[h+\]", code)
+        code = re.sub(r"\[[^\]]*\]", "", code)
+        if total or re.search(r"[dmyhs]", code.replace("general", "")):
+            custom[int(f.get("numFmtId"))] = "hours" if total else "date" if re.search(r"[dy]", code) or not re.search(r"[hs]", code) else "time"
     xfs = st.find(S + "cellXfs")
-    out = set()
+    out = {}
     for i, xf in enumerate(xfs if xfs is not None else []):
         nid = int(xf.get("numFmtId", "0"))
         if nid in DATE_IDS or custom.get(nid):
-            out.add(i)
+            out[i] = custom.get(nid) or ("hours" if nid == 46 else "time" if nid in (18, 19, 20, 21, 45, 47) else "date")
     return out
 
 
@@ -244,11 +257,11 @@ def _sheet(ws, shared, date_styles, date1904):
             if t == "s" and val:
                 val = shared[int(val)] if int(val) < len(shared) else ""
             elif t == "inlineStr":
-                val = "".join(x.text or "" for x in c.iter(S + "t"))
+                val = "".join(_stext(x) for x in c.findall(S + "is"))
             elif t == "b":
                 val = "TRUE" if val == "1" else "FALSE"
             elif val and t not in ("str", "e"):
-                val = _num(val, int(c.get("s", "0")) in date_styles, date1904)
+                val = _num(val, date_styles.get(int(c.get("s", "0"))), date1904)
             if f is not None and (f.text or "").strip():
                 formulas += 1
                 val = f"{val} (={f.text.strip()})" if val != "" else f"(={f.text.strip()}, not calculated yet)"
@@ -271,14 +284,20 @@ def _sheet(ws, shared, date_styles, date1904):
     return md + ("\n\n" + " ".join(notes) if notes else "")
 
 
-def _num(val, is_date, date1904):
+def _num(val, kind, date1904):
     try:
         x = float(val)
     except ValueError:
         return val
-    if is_date and 0 < x < 2958466:
+    if kind == "hours" and x >= 0:
+        m = round(x * 1440)
+        return f"{m // 60}:{m % 60:02d}"
+    if kind == "time" and 0 <= x < 1:
+        m, s = divmod(round(x * 86400) % 86400, 60)
+        return f"{m // 60:02d}:{m % 60:02d}" + (f":{s:02d}" if s else "")
+    if kind and 0 < x < 2958466:
         base = datetime.datetime(1904, 1, 1) if date1904 else datetime.datetime(1899, 12, 30)
-        d = base + datetime.timedelta(days=x)
+        d = base + datetime.timedelta(seconds=round(x * 86400))
         return d.strftime("%Y-%m-%d %H:%M") if d.hour or d.minute else d.strftime("%Y-%m-%d")
     if x == int(x) and abs(x) < 1e15:
         return str(int(x))

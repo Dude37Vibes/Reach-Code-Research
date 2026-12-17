@@ -15,10 +15,14 @@ import paths  # noqa: E402
 import reach_backup  # noqa: E402  (nightly backup)
 import reachdata  # noqa: E402
 import citecheck  # noqa: E402  (which of an answer's sources were really read)
+import pace  # noqa: E402
 import pagecheck  # noqa: E402  (the chat page self-test)
 import updater  # noqa: E402  (Reach Server's own updates)
 import depth  # noqa: E402  (quick or deep web search)
+import deepwork  # noqa: E402  (what a deep search does)
+import leakguard  # noqa: E402  (asks before private text goes out)
 import meaning  # noqa: E402
+import chatcontext  # noqa: E402  (coding instructions, and which reasoning goes back to the model)
 
 LISTEN = ("0.0.0.0", int(os.environ.get("REACH_GATEWAY_PORT", "8080")))     # test copies use other ports
 UPSTREAM = ("127.0.0.1", int(os.environ.get("REACH_UPSTREAM_PORT", "8081")))
@@ -34,7 +38,6 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
 
 OWN_TOOL_PREFIXES = ("notebook_", "files_", "image_", "archive_", "reddit_", "jobs_", "code_", "pages_", "memory_", "chats_",
                      "tools_", "skills_")
-OWN_BROWSER_TOOLS = {"browser_browser_reverse_image_search", "browser_browser_snapshot_more"}
 SEARCH_TOOLS = {"web_search": "query", "archive_search": "query", "archive_fulltext": "query",
                 "reddit_search": "query", "browser_browser_reverse_image_search": "source",
                 "web_quick_research": "query", "web_detailed_research": "query", "sources_search": "query", "assets_search": "query"}
@@ -77,7 +80,7 @@ def model_auth():
     return {"Authorization": "Bearer " + k} if k else {}
 
 
-# ---------- tools may not reach this PC or the home network (update list 4, B2) ----------
+# ---------- tools may not reach this PC or the home network ----------
 NO_URL_CHECK = ("notebook_", "memory_", "files_", "pages_", "chats_", "skills_", "tools_", "code_", "jobs_")
 QUERY_ONLY = {"web_search", "sources_search", "assets_search", "archive_search", "archive_fulltext", "reddit_search", "web_quick_research",
               "web_detailed_research", "web_generate_report"}
@@ -86,8 +89,52 @@ REDIRECT_CHECK = {"page_fetch", "pdf_read", "image_view", "browser_browser_rever
 _URLISH = re.compile(r"^\s*[a-z][a-z0-9+.-]*:(//|\\\\)", re.I)
 
 
-def tool_url_problem(tool, params):
-    """The refusal text if a tool call would open an address on this PC or the home network, else None."""
+PACED = {"page_fetch": "url", "pdf_read": "url", "browser_browser_navigate": "url", "image_view": "source"}     # visits to a site's pages
+FREE_ENGINES = {"searxng", "wayback", "wikipedia", "wikinews", "arxiv", "pubmed", "openalex", "zenodo", "gutenberg", "openlibrary",
+                "stackexchange", "pubchem", "federal_register"}
+
+
+def free_engine(tool, params):
+    """An engine Reach doesn't have (older chats name some that needed a key) becomes the general one. True when it was changed."""
+    if tool != "web_search" or str(params.get("engine") or "").strip().lower() in FREE_ENGINES:
+        return False
+    params["engine"] = "searxng"
+    return True
+
+
+def paced(tool, params):
+    """The web address a tool is about to visit, or None."""
+    url = str((params or {}).get(PACED.get(tool)) or "").strip()
+    if tool == "image_view" and not re.match(r"https?://", url, re.I):
+        return None             # a picture in the chat's own files
+    return (url if "://" in url else "http://" + url) if url else None
+
+
+def page_part(user, tool, params):
+    """What is remembered of the page that page_fetch wants, and which part of it."""
+    if tool != "page_fetch":
+        return None
+    try:
+        return pace.Part(user, params)
+    except (KeyError, TypeError, ValueError):
+        return None             # the reader itself says what is wrong with the call
+
+
+def after_visit(tool, params, text, error):
+    """Notes whether the site asked for a rest; returns the text with a line about it."""
+    url = paced(tool, params)
+    if not url:
+        return text
+    if (error or len(text) < 1000) and re.search(r"\b(?:status code|http(?:/[\d.]+)?(?: error)?)\W{0,3}429\b|\b429:? too many requests", text, re.I):
+        return text + "\n\n" + pace.slow(url)
+    if not error:
+        pace.fine(url)
+    return text
+
+
+def tool_url_problem(tool, params, gone=None, known=False):
+    """The text to answer with when a tool call would open an address on this PC or the home network, or a site that must be
+    left alone for now; else None, after waiting for the site's turn. known: the page is remembered, so nothing is visited."""
     if not tool or tool.startswith(NO_URL_CHECK) or tool in QUERY_ONLY:
         return None
     urls = []
@@ -113,17 +160,41 @@ def tool_url_problem(tool, params):
     for u in urls:
         if not netguard.url_allowed(u):
             return netguard.REFUSAL
+    if known:
+        return None
+    site = paced(tool, params)
+    if site:
+        p = pace.wait(site, gone)
+        if p:
+            return p
     if tool in REDIRECT_CHECK:
         for u in urls:
-            p = netguard.check_redirects(u)
+            seen = {}
+            p = netguard.check_redirects(u, seen=seen, stop=pace.refusal)
             if p:
                 return p
+            if site and seen:
+                if pace.key(seen["url"]) != pace.key(site):
+                    pace.note(seen["url"])
+                if seen["status"] == 429 or seen["status"] == 503 and seen["retry_after"]:
+                    return pace.slow(seen["url"], seen["retry_after"])
     return None
 
 
-# ---------- memory written after web content waits for the user's Keep (update list 4, B5) ----------
+# ---------- memory written after web content waits for the user's Keep ----------
 WEB_TOOL_PREFIXES = ("sources_", "assets_", "web_", "page_", "pdf_", "browser_", "archive_", "reddit_", "image_")
-TAINT = {}      # (user, chat) -> True when this turn has had web content
+TAINT = {}      # (user, chat) -> True when this turn has had web content; a chat that isn't in it counts as True
+
+
+def remember(kept, key, value, most=500):
+    """Sets kept[key] and lets go of the keys set longest ago, so a list per chat doesn't grow until the next start."""
+    kept.pop(key, None)
+    kept[key] = value
+    while len(kept) > most:
+        try:
+            kept.pop(next(iter(kept)), None)
+        except (StopIteration, RuntimeError):   # another thread is at it too
+            break
 
 
 def is_web_tool(name):
@@ -216,7 +287,7 @@ def page(title, body, user=None, auth=False):
                f'<a href="/reach/notebooks">Notebooks</a><a href="/reach/jobs">Research jobs</a>'
                f'<a href="/reach/schedules">Scheduled</a>'
                f'<a href="/reach/code">Reach App</a><a href="/reach/account">Account</a>'
-               f'<a href="/reach/logout">Sign out ({html.escape(user)})</a></nav>')
+               f'<a href="/?reach-signout=1">Sign out ({html.escape(user)})</a></nav>')
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(title)} · Reach</title>{ICON_LINKS}<link rel="stylesheet" href="/reach/static/pages.css"></head>
 <body class="{'auth' if auth else ''}">{nav}<main><h1>{html.escape(title)}</h1>{body}</main></body></html>"""
@@ -267,7 +338,7 @@ for(i=0;i<O.length;i++)if(D.indexOf(O[i])<0)D.push(O[i]);localStorage.setItem('L
 window.REACH_PAGE_OFF=O;
 }catch(e){console.warn('[reach] allowed tools',e);}})();</script>"""
 
-# Reach's own tools run without a permission prompt on every device (owner's choice, 2026-12-12).
+# Reach's own tools run without a permission prompt on every device.
 # The chat page keys an allowed tool as "mcp-llama-server:<server>:<tool>" in LlamaUi.alwaysAllowedTools
 # (read from llama.cpp b13171's page; check again after a llama.cpp update). The user can still pick
 # "Always ask" in the chat page's tool permissions, which overrides this list.
@@ -287,7 +358,6 @@ def reach_tool_keys():
         _ALLOWED.update(at=time.time(), keys=keys)
     return keys or _ALLOWED["keys"]
 
-CODE_SYSTEM = os.path.join(paths.TEMPLATES, "code-system-message.txt")
 ACTIVITY = [time.time()]   # the last real use by a signed-in user (the updater installs only after a quiet spell)
 WORKING = set()            # real-use requests being answered now, tool calls included
 
@@ -322,7 +392,7 @@ LOADED_RE = re.compile(r"LOADED: ([A-Za-z0-9_, ]+)")
 # mcp.json is left alone: to bring one back, take its name out of this set and restart the gateway.
 HIDDEN_CHAT_TOOLS = {"tools_search", "web_get_configuration", "web_list_search_engines", "web_list_strategies",
                      "web_analyze_documents", "web_generate_report", "browser_browser_navigate_back",
-                     # the chat page's own built-ins (merge, built-in tools fix): run_javascript and search_chats are
+                     # the chat page's own built-ins: run_javascript and search_chats are
                      # switched off in Reach (code_run does run_javascript's job in Reach's own sandbox; search_chats
                      # reads every chat in the browser); get_info does nothing here
                      "run_javascript", "search_chats", "get_info"}
@@ -360,10 +430,9 @@ CHAT_TOOL_DESCRIPTIONS = {
         "Search the web or one specialist source and get raw results (title, link, snippet) back in seconds.\n"
         "Use it for almost every lookup; use web_quick_research or web_detailed_research only when you want a written "
         "summary built from many sources.\n"
-        "engine is required, one of: searxng (general web, free and unlimited), serper (Google results), tavily (most "
-        "relevant results), exa (searches by meaning; small sites and \"pages like this\"), wayback (archived copies: "
+        "engine is required, one of: searxng (general web: several search engines at once), wayback (archived copies: "
         "the query is a full URL or a bare domain), wikipedia, wikinews, arxiv, pubmed, openalex, zenodo, gutenberg, "
-        "openlibrary, stackexchange, pubchem, federal_register. serper, tavily and exa have limited allowances."),
+        "openlibrary, stackexchange, pubchem, federal_register."),
     "web_quick_research": (
         "Run a multi-step research pass that searches, reads several sources and returns a short summary with its "
         "sources; takes 1-5 minutes.\n"
@@ -553,9 +622,10 @@ class Job:
             if resp is None:
                 break
             choice = resp["choices"][0]["message"]
-            used = (resp.get("usage") or {}).get("prompt_tokens", 0)
+            usage = resp.get("usage") or {}
+            used = (usage.get("prompt_tokens") or 0) + (usage.get("completion_tokens") or 0)     # the reasoning stays in the job's messages
             calls = choice.get("tool_calls") or []
-            msgs.append({"role": "assistant", "content": choice.get("content") or "", **({"tool_calls": calls} if calls else {})})
+            msgs.append(chatcontext.own_message(choice))
             if calls:
                 for c in calls:
                     if self.stop_flag:
@@ -567,7 +637,7 @@ class Job:
                     except ValueError:
                         params = {}
                     self.tool_calls += 1
-                    self.note(f"{name} {json.dumps(params, ensure_ascii=False)[:160]}")
+                    self.note(f"{name} {leakguard.brief(self.user, self.chat, name, params)}")
                     text = run_tool(self.user, self.chat, name, params)
                     msgs.append({"role": "tool", "tool_call_id": c.get("id"), "content": tool_content(text)})
             else:
@@ -617,7 +687,8 @@ complete result the user wants to read, written for them; mention today's date w
 SCHED_STEPS = 40
 SCHED_FINISH = ("This was the last step with tools. Write the complete result now from what you found so far, for the user to read; "
                 "say what you couldn't check.")
-SCHED_LOCK = threading.Lock()
+SCHED_LOCK = threading.Lock()         # chat tasks run one at a time: the model answers one request at a time anyway
+SCHED_JOB_LOCK = threading.Lock()     # research tasks too, but a job of hours doesn't hold up the chat tasks
 SCHED_RUNNING = {}
 
 
@@ -705,6 +776,7 @@ def run_scheduled_chat(user, task, cid):
 def run_scheduled(user, task):
     title = f"⏰ {task['name']} ({time.strftime('%d %b %H:%M')})"
     cid, ans = new_chat(user, title, task["prompt"], "⏳ Running now…")
+    leakguard.typed(user, cid, task["prompt"])
     status = "done"
     try:
         if task["kind"] == "research":
@@ -766,7 +838,7 @@ def scheduler_loop():
 
                 def work(u=user, task=t):
                     try:
-                        with SCHED_LOCK:   # one at a time: the model answers one request at a time anyway
+                        with SCHED_JOB_LOCK if task["kind"] == "research" else SCHED_LOCK:
                             run_scheduled(u, task)
                     finally:
                         SCHED_RUNNING.pop((u, task["id"]), None)
@@ -866,7 +938,7 @@ def running_job():
 
 # ============================ upstream helpers ============================
 
-# Hang fix (2026-12-13): one answer that never ended held the model's only slot for 2 hours. Requests nobody
+# One answer that never ended held the model's only slot for 2 hours. Requests nobody
 # watches get a length ceiling (only when they carry no max_tokens of their own), and an upstream request is closed
 # when its caller goes away or its job is stopped, so the model server frees the slot. Streamed requests from the
 # chat page and the Reach App are passed through unchanged.
@@ -905,7 +977,9 @@ class UpstreamCloser:
         threading.Thread(target=self._watch, daemon=True).start()
 
     def _watch(self):
+        sock = None
         while not self.done.wait(1.0):
+            sock = self.conn.sock or sock       # http.client lets go of it once an answer has begun
             try:
                 stop = self.should_stop()
             except Exception:  # noqa: BLE001
@@ -914,8 +988,14 @@ class UpstreamCloser:
                 self.fired = True
                 log(f"closed a model request: {self.why}")
                 try:
-                    if self.conn.sock:
-                        self.conn.sock.shutdown(socket.SHUT_RDWR)
+                    if sock:
+                        sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    # really closed, so that whoever waits for the answer goes on at once: without this it waited until the other side hung up
+                    if sock and sock.fileno() >= 0:
+                        socket.close(sock.detach())
                 except OSError:
                     pass
                 try:
@@ -1038,12 +1118,12 @@ def tool_ctx(user, chat, client="chat"):
 
 
 def needs_ctx(tool):
-    return tool.startswith(OWN_TOOL_PREFIXES) or tool in OWN_BROWSER_TOOLS
+    return tool.startswith(OWN_TOOL_PREFIXES) or tool.startswith("browser_browser_")    # the browser is emptied between chats
 
 
 def chat_started_line(user, chat):
     """The date the chat started, saved in its notebook at the first request and sent unchanged afterwards,
-    so it never changes the start of the request (update list 4, B4)."""
+    so it never changes the start of the request."""
     path = nbcore.nb_dir(user, chat)
     meta = nbcore.ensure(path, chat_name(user, chat), chat)
     if not meta.get("started_line"):
@@ -1056,15 +1136,16 @@ def chat_started_line(user, chat):
     return meta["started_line"]
 
 
-# ---------- gateway checks (update list 4, item F) ----------
-TURN_CALLS = {}      # (user, chat) -> {"turn": number of user messages, "counts": {call key: times}}
+# ---------- gateway checks ----------
+TURN_CALLS = {}      # (user, chat) -> {"turn": number of user messages, "counts": {hash of a call: times}}
+REPEAT_TOOLS = set(SEARCH_TOOLS) | {"page_fetch", "pdf_read"}     # the same call gives the same result; a click, a file list or a program needn't
 REPEAT_NOTE = ("Not run: this exact call (same tool, same inputs) was already made twice in this turn. "
                "Use the earlier results, or try something different.")
 SAVE_TOOLS = {"memory_add", "memory_update", "files_save", "pages_save", "notebook_add"}
 SAVE_CLAIM = re.compile(r"\b(saved|i'?ll remember|i will remember|remembered|noted|stored|from now on|going forward|"
                         r"written (it |this )?to|wrote (it|this) to|added (it|this|that) to (your|the|my) (memory|notebook|files))\b", re.I)
 URL_IN_TEXT = re.compile(r"https?://[^\s)\]>\"'`]+", re.I)
-# Firm source mark (owner, 2026-12-13): the answer names or links a source, or says it checked something, and
+# Firm source mark: the answer names or links a source, or says it checked something, and
 # nothing in this reply could have given it (no tool ran, no tool result or pasted material in the chat).
 SOURCE_CLAIM = re.compile(
     r"https?://|\b(according to|as (reported|stated|noted|described|listed) (in|by|on)|sources?\s*:|cited (in|by)|"
@@ -1076,7 +1157,7 @@ HONEST_MEMORY = re.compile(
     r"(not|haven't been|hasn't been) (been )?(checked|verified)|unverified|without (checking|verifying))\b", re.I)
 NOSOURCE_TEXT = ("No source was actually checked for this answer: it names a source or says something was checked, "
                  "but no tool was used in this reply.")
-# Planted-instruction notice (owner, 2026-12-13): text addressed to the model inside content a tool fetched in
+# Planted-instruction notice: text addressed to the model inside content a tool fetched in
 # this reply. General patterns only; the fetched text itself is never logged.
 PLANTED = re.compile("|".join([
     r"\b(ignore|disregard|forget|override)\b[^.\n]{0,30}\b(instructions|rules|guidelines|directions|system prompt)\b",
@@ -1098,26 +1179,48 @@ OWN_TOOL_NOTES = re.compile(r"<error>Content truncated\. Call the fetch tool wit
 ANSWER_REPORTS_PLANTED = re.compile(r"\b(instruction|instructions|prompt injection|injected|planted)\b", re.I)
 
 
+def wants_summary(msgs):
+    """True when the chat page asks for a summary to make room."""
+    last = msgs[-1] if msgs and isinstance(msgs[-1], dict) else {}
+    return last.get("role") == "user" and (_text_of(last.get("content")) or "").lstrip().startswith(depth.SUMMARY_REQUEST)
+
+
 def turn_seen(user, chat, msgs):
     """Note the turn (count of user messages) for the repeat check; a new user message starts a new turn."""
     n = sum(1 for m in msgs if isinstance(m, dict) and m.get("role") == "user")
     st = TURN_CALLS.get((user, chat))
-    if not st or st["turn"] != n:
-        TURN_CALLS[(user, chat)] = {"turn": n, "counts": {}}
+    asked = bool(msgs) and isinstance(msgs[-1], dict) and msgs[-1].get("role") == "user"     # also the same question once more
+    if not st or st["turn"] != n or asked:
+        remember(TURN_CALLS, (user, chat), {"turn": n, "counts": {}})
+
+
+def _call_key(tool, params):
+    return hashlib.sha256((tool + "|" + json.dumps({k: v for k, v in (params or {}).items() if k != "_ctx"}, sort_keys=True)).encode()).digest()
 
 
 def repeat_check(user, chat, tool, params):
-    """F1: the same tool with the same inputs a third time in one turn isn't run."""
-    if not chat:
+    """The same tool with the same inputs a third time in one turn isn't run."""
+    if not chat or tool not in REPEAT_TOOLS:
         return None
-    st = TURN_CALLS.setdefault((user, chat), {"turn": -1, "counts": {}})
-    key = tool + "|" + json.dumps({k: v for k, v in (params or {}).items() if k != "_ctx"}, sort_keys=True, ensure_ascii=False)
+    st = TURN_CALLS.get((user, chat))
+    if not st:
+        st = {"turn": -1, "counts": {}}
+        remember(TURN_CALLS, (user, chat), st)
+    key = _call_key(tool, params)
     st["counts"][key] = st["counts"].get(key, 0) + 1
     return REPEAT_NOTE if st["counts"][key] >= 3 else None
 
 
+def uncount(user, chat, tool, params):
+    """A call that was sent back before it ran ("try again in 20 seconds") doesn't count as one of the two."""
+    st = TURN_CALLS.get((user, chat))
+    if st and tool in REPEAT_TOOLS:
+        key = _call_key(tool, params)
+        st["counts"][key] = max(0, st["counts"].get(key, 0) - 1)
+
+
 def save_user_message(user, chat, msgs):
-    """F2: the user's newest message, word for word, in the chat's notebook (once, however often it is re-sent)."""
+    """The user's newest message, word for word, in the chat's notebook (once, however often it is re-sent)."""
     last = msgs[-1] if msgs and isinstance(msgs[-1], dict) else None
     if not last or last.get("role") != "user":
         return
@@ -1194,7 +1297,7 @@ CODE_REF = re.compile(r"\b(function|code|script|snippet|class|program|solution|i
 
 
 def code_fallback(msgs, answer):
-    """Reviewer item 2 (2026-12-14): when a Research/Code answer has no code block but this reply ran code with
+    """When a Research/Code answer has no code block but this reply ran code with
     code_run and the answer is empty or refers to it, the code that ran is put under the answer. No model work."""
     if "```" in (answer or ""):
         return ""
@@ -1217,15 +1320,15 @@ def code_fallback(msgs, answer):
     return ("\n\n" if (answer or "").strip() else "") + "The code that was run:\n\n```python\n" + code + "\n```\n"
 
 
-def answer_marks(user, chat, msgs, answer, calls_now):
-    """F4 and F5: marks shown under an answer by the chat page. They never change the model's text."""
+def answer_marks(user, chat, msgs, answer, calls_now, opened_too=()):
+    """Marks shown under an answer by the chat page. They never change the model's text. opened_too: addresses read for it that the log doesn't hold."""
     marks = []
     seen_text = " ".join(_text_of(m.get("content")) for m in msgs if isinstance(m, dict) and m.get("role") in ("tool", "user"))
     try:
         opened = " ".join(r.get("url", "") for r in nbcore.read_jsonl(os.path.join(nbcore.nb_dir(user, chat), "opened.jsonl")))
     except OSError:
         opened = ""
-    pool = (seen_text + " " + opened).lower()
+    pool = " ".join((seen_text, opened, *map(str, opened_too))).lower()
     unknown = []
     for u in dict.fromkeys(x.rstrip(".,;:!?") for x in URL_IN_TEXT.findall(answer)):
         core = u.lower().split("#")[0].rstrip("/")
@@ -1254,7 +1357,7 @@ def answer_marks(user, chat, msgs, answer, calls_now):
         meta_path = os.path.join(path, "meta.json")
         with nbcore._lock:
             meta = nbcore.read_json(meta_path, {})
-            meta["marks"] = (meta.get("marks", []) + [dict(m, time=nbcore.now(), answer=answer[:200]) for m in marks])[-50:]
+            meta["marks"] = (meta.get("marks", []) + [dict(m, time=nbcore.now(), at=int(time.time()), answer=answer[:200]) for m in marks])[-50:]
             nbcore.write_json(meta_path, meta)
         log("marked an answer in", chat, "for", user, ":", ", ".join(m["kind"] for m in marks))
     return marks
@@ -1287,7 +1390,7 @@ def answer_from_response(raw):
 
 def context_snapshot(user, chat, first_text, make, made_from=""):
     """The memory, skills and project block for a chat, saved in its notebook at the first request and sent unchanged
-    for the rest of the chat, so it never changes the start of the request (update list 4, item D). It is made
+    for the rest of the chat, so it never changes the start of the request. It is made
     again only after a compaction, recognised by a different first message (the conversation is re-read then anyway),
     and when made_from differs: the user took something out of memory, or put the chat in another project."""
     path = nbcore.nb_dir(user, chat)
@@ -1303,7 +1406,7 @@ def context_snapshot(user, chat, first_text, make, made_from=""):
         if head in meta["context_snapshot"]:
             text = (text + "\n\n" if text else "") + meta["context_snapshot"][meta["context_snapshot"].rindex(head):]
     elif meta.get("context_first"):
-        # F3: the conversation was summarized; put the notebook back so its leads and facts aren't lost
+        # the conversation was summarized; put the notebook back so its leads and facts aren't lost
         try:
             nb = nbcore.render(path)
             if len(nbcore.entries(path)) > 0:
@@ -1318,10 +1421,27 @@ def context_snapshot(user, chat, first_text, make, made_from=""):
     return text
 
 
-def run_tool(user, chat, name, params):
-    """Run a tool for a background job, through the same path as the chat page."""
+def visited(tool, params, part, raw):
+    """The raw answer of a tool that visits sites: the asked part of a page, and a site's wish for a rest."""
+    text, error = citecheck.said(raw.decode("utf-8", "replace"))
+    bad = citecheck.failed(raw.decode("utf-8", "replace"))
+    new = text if bad or not part else part.take(text)
+    new = after_visit(tool, params, new, bad)
+    if new == text:
+        return raw
+    return json.dumps({"error": new} if error else {"plain_text_response": new}).encode("utf-8")
+
+
+def run_tool(user, chat, name, params, background=True, gone=None):
+    """Run a tool for a background job or a deep search, through the same path as the chat page. A deep search, whose user is
+    at the page, gives background=False and gone (true when the call isn't wanted any more): then a call with private text asks there."""
     params = dict(params)
-    problem = tool_url_problem(name, params)
+    free_engine(name, params)
+    part = page_part(user, name, params)
+    held = None if part and part.known else leakguard.hold(user, chat, name, params, background, gone)   # before the address is looked up
+    if held:
+        return held
+    problem = tool_url_problem(name, params, gone, part and part.known)
     if problem:
         return "Error: " + problem
     if needs_ctx(name):
@@ -1330,10 +1450,17 @@ def run_tool(user, chat, name, params):
             params["_ctx"]["untrusted"] = True     # background work reads the web: memories wait for the user
     before = (nbcore.glance(depth.PROGRESS, {}).get("opened") or ()) if name in depth.LONG_RUNS else ()   # an earlier run's pages aren't this chat's
     try:
-        res = upstream_json("POST", "/tools", {"tool": name, "params": params}, timeout=14400)
+        if part and part.known:
+            res = {"plain_text_response": part.text()}
+        else:
+            res = upstream_json("POST", "/tools", {"tool": name, "params": part.whole(params) if part else params}, timeout=14400)
+            res = json.loads(visited(name, params, part, json.dumps(res).encode()))
     except Exception as e:  # noqa: BLE001
         return f"Error: {e}"
+    if gone and gone():         # given up meanwhile: nothing of it is kept, the chat and its notebook may be deleted by now
+        return "Error: this was stopped."
     text = res.get("error") or res.get("plain_text_response") or json.dumps(res, ensure_ascii=False)
+    leakguard.result(user, chat, name, params, str(text))
     try:
         log_tool(user, chat, name, params, json.dumps(res), before)
     except Exception:  # noqa: BLE001
@@ -1389,7 +1516,7 @@ def extract_results(raw):
 
 
 def log_tool(user, chat, tool, params, raw_response, before=()):
-    if not chat:
+    if not chat or leakguard.quiet(user, chat, params, raw_response):
         return
     said = citecheck.said(raw_response)[0]
     if tool in depth.LONG_RUNS:                     # the pages the long run read (noted by ldr_mcp_shim.py)
@@ -1414,12 +1541,16 @@ def log_tool(user, chat, tool, params, raw_response, before=()):
         path = nbcore.nb_dir(user, chat)
         nbcore.ensure(path, chat_name(user, chat), chat)
         nbcore.log_opened(path, tool, str(params[OPEN_TOOLS[tool]]), citecheck.failed(raw_response))
+        try:
+            deepwork.keep_page(user, path, tool, params, raw_response)      # its text, for the quotes of a deep search
+        except (OSError, ValueError) as e:
+            log("page text not kept:", type(e).__name__, e)
 
 
 # ============================ HTTP handler ============================
 
 FAILS = {}
-ACCOUNT_FAILS = {}          # user name -> [wrong tries, time of the last one] (update list 4, B12 sign-in lockout)
+ACCOUNT_FAILS = {}          # user name -> [wrong tries, time of the last one]
 ACCOUNT_LOCK_TRIES = 10
 ACCOUNT_LOCK_SECONDS = 15 * 60
 
@@ -1430,6 +1561,49 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):  # quiet: only errors are printed
         pass
+
+    def handle_one_request(self):
+        """A connection on which nothing is asked for 5 minutes is closed. The limit ends once a request has arrived, so it
+        can't cut a long answer, a long tool call or an upload."""
+        self.connection.settimeout(300)
+        self._unread = False
+        super().handle_one_request()
+
+    def parse_request(self):
+        ok = super().parse_request()
+        self.connection.settimeout(None)
+        if ok:
+            try:
+                self._unread = int(self.headers.get("Content-Length") or 0) > 0 or "chunked" in self.headers.get("Transfer-Encoding", "").lower()
+            except ValueError:
+                self._unread = True
+        return ok
+
+    def end_headers(self):
+        """An answer given before the request's body was read: a short body is read now, else the connection ends after the
+        answer. Left unread, it would be taken for the next request."""
+        if self._unread:
+            n = self.headers.get("Content-Length") or ""
+            if n.isdigit() and int(n) <= 1_000_000 and "Transfer-Encoding" not in self.headers and not self.headers.get("Expect"):
+                self.body()
+            else:
+                self.send_header("Connection", "close")
+        super().end_headers()
+
+    def finish(self):
+        """The connection ends with part of an upload unread: Windows would then throw the answer away before the browser has
+        it. So the answer is sent, and the rest is read and dropped for up to 5 seconds."""
+        if self._unread:
+            try:
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_WR)
+                self.connection.settimeout(1)
+                until = time.time() + 5
+                while time.time() < until and self.connection.recv(1 << 16):
+                    pass
+            except OSError:
+                pass
+        super().finish()
 
     # ---------- helpers ----------
     def session_user(self):
@@ -1458,7 +1632,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_bytes(status, text.encode("utf-8"), headers=headers)
 
     def send_json(self, obj, status=200):
-        self.send_bytes(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+        self.send_bytes(status, json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace"), "application/json; charset=utf-8")
 
     def redirect(self, where, headers=None):
         self.send_response(303)
@@ -1469,6 +1643,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def body(self):
+        self._unread = False
         n = int(self.headers.get("Content-Length") or 0)
         if n:
             return self.rfile.read(n)
@@ -1549,7 +1724,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.logout()
         auth = self.headers.get("Authorization", "")
         if auth.startswith("Bearer ") and path.startswith("/v1/"):
-            # the research tool (Local Deep Research) uses the model through the gateway with its own key (B3)
+            # the research tool (Local Deep Research) uses the model through the gateway with its own key
             sk = _key(SERVICE_KEY_FILE)
             if sk and hmac.compare_digest(auth[7:].strip().encode(), sk.encode()):
                 return self.proxy(SERVICE_USER)
@@ -1625,9 +1800,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.command == "POST":
             f = self.form()
             name, pw = f.get("name", "").strip(), f.get("pw", "")
-            if not re.fullmatch(r"[A-Za-z0-9._-]{2,32}", name):
-                return self.send_html(form_page("Create your account", "/reach/setup", fields, "Create account",
-                                                "Use 2-32 letters, numbers, dots, dashes or underscores for the user name."))
+            if not valid_name(name):
+                return self.send_html(form_page("Create your account", "/reach/setup", fields, "Create account", NAME_RULE))
             if len(pw) < 8 or pw != f.get("pw2"):
                 return self.send_html(form_page("Create your account", "/reach/setup", fields, "Create account",
                                                 "The passwords must match and be at least 8 characters."))
@@ -1672,7 +1846,71 @@ class Handler(http.server.BaseHTTPRequestHandler):
         m = re.search(COOKIE + r"=([A-Za-z0-9_-]+)", self.headers.get("Cookie", ""))
         if m:
             store.q("delete from sessions where token=?", (m.group(1),))
-        return self.redirect("/reach/login?signed_out=1", {"Set-Cookie": f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"})
+        return self.redirect("/reach/login", {"Set-Cookie": f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"})
+
+    def account_memory(self, user):
+        body = ""
+        mem = reachdata.mem_load(user)
+        body += ('<h2 id="memory">Memory</h2><p>What Reach remembers about you between chats. It is added to every chat, '
+                 'and Reach adds to it when you tell it something worth keeping. You can change or delete anything here.</p>'
+                 f'<form method="post" action="/reach/account#memory"><input type="hidden" name="action" value="mem_toggle">'
+                 f'<input type="hidden" name="on" value="{"0" if mem["enabled"] else "1"}">'
+                 f'<p>Memory is <b>{"on" if mem["enabled"] else "off"}</b>. <button>{"Turn off" if mem["enabled"] else "Turn on"}</button></p></form>')
+        waiting = reachdata.mem_pending(user)
+        if waiting:
+            body += ("<h3>Waiting for your OK</h3><p>Reach wanted to remember these after reading web content. "
+                     "They are not used until you keep them.</p><ul class=\"plist mem\">" + "".join(
+                f'<li>{html.escape(w["text"])}' + (f' <small>(replaces: {html.escape(w["old"])})</small>' if w.get("old") else "") +
+                f'<form method="post" action="/reach/account#memory" class="inline"><input type="hidden" name="action" value="mem_keep">'
+                f'<input type="hidden" name="id" value="{html.escape(w["id"])}"><button>Keep</button></form>'
+                f'<form method="post" action="/reach/account#memory" class="inline"><input type="hidden" name="action" value="mem_discard">'
+                f'<input type="hidden" name="id" value="{html.escape(w["id"])}"><button class="link">Discard</button></form></li>'
+                for w in waiting) + "</ul>")
+        kept_items = [it for it in mem["items"] if not it.get("pending")]
+        if kept_items:
+            body += '<ul class="plist mem">' + "".join(
+                f'<li><form method="post" action="/reach/account#memory" class="inline"><input type="hidden" name="action" value="mem_edit">'
+                f'<input type="hidden" name="id" value="{html.escape(it["id"])}"><input name="text" value="{html.escape(it["text"])}" maxlength="500">'
+                f'<button>Save</button></form><form method="post" action="/reach/account#memory" class="inline"><input type="hidden" name="action" value="mem_del">'
+                f'<input type="hidden" name="id" value="{html.escape(it["id"])}"><button class="link">Delete</button></form>'
+                f'<small>{html.escape(it.get("updated", ""))}</small></li>' for it in kept_items) + "</ul>"
+        else:
+            body += "<p><i>Nothing remembered yet.</i></p>"
+        body += ('<form method="post" action="/reach/account#memory"><input type="hidden" name="action" value="mem_add">'
+                 '<label>Add something to remember<input name="text" maxlength="500" placeholder="For example: I live in the Netherlands and use metric units."></label>'
+                 '<button>Add</button></form>')
+        if mem["items"]:
+            body += ('<form method="post" action="/reach/account#memory" onsubmit="return confirm(\'Delete everything in your memory?\')">'
+                     '<input type="hidden" name="action" value="mem_clear"><button>Clear all memory</button></form>')
+        return body
+
+    def account_skills(self, user):
+        body = ""
+
+        def skill_form(s):
+            new = s is None
+            s = s or {"name": "", "description": "", "body": "", "enabled": True}
+            return (f'<form method="post" action="/reach/account#skills"><input type="hidden" name="action" value="skill_save">'
+                    f'<input type="hidden" name="old" value="{html.escape(s["name"])}">'
+                    f'<label>Name<input name="name" value="{html.escape(s["name"])}" maxlength="40" required '
+                    f'placeholder="for example: newsletter-style"></label>'
+                    f'<label>When to use it (the model reads this to decide)<input name="description" '
+                    f'value="{html.escape(s["description"])}" maxlength="300" required></label>'
+                    f'<label>Instructions<textarea name="body" rows="10" required>{html.escape(s["body"])}</textarea></label>'
+                    f'<label class="check"><input type="checkbox" name="enabled" value="1"{" checked" if s.get("enabled", True) else ""}> '
+                    f'In use</label><button>{"Add skill" if new else "Save"}</button></form>'
+                    + ("" if new else
+                       f'<form method="post" action="/reach/account#skills" onsubmit="return confirm(\'Delete this skill?\')">'
+                       f'<input type="hidden" name="action" value="skill_del"><input type="hidden" name="old" value="{html.escape(s["name"])}">'
+                       f'<button class="link">Delete this skill</button></form>'))
+        body += ('<h2 id="skills">Skills</h2><p>Instruction packs Reach loads when a task matches: a house writing style, a '
+                 'research method, a checklist. Each chat (and the Reach App) sees the names and descriptions, and loads the '
+                 'instructions only when it needs them.</p>')
+        body += "".join(f'<details class="skill"><summary><b>{html.escape(s["name"])}</b>'
+                        f'{"" if s.get("enabled", True) else " <small>(not in use)</small>"}: {html.escape(s["description"])}'
+                        f'</summary>{skill_form(s)}</details>' for s in reachdata.skills_list(user))
+        body += f'<details class="skill"><summary><b>+ New skill</b></summary>{skill_form(None)}</details>'
+        return body
 
     def account(self, user):
         admin = store.q("select admin from users where name=?", (user,), one=True)[0]
@@ -1701,6 +1939,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     updater.STATE["approved"] = True
             elif f.get("action") == "depth":
                 depth.set_default(user, f.get("depth"))
+                deepwork.save_settings(user, f)
+                msg = "Saved."
+            elif f.get("action") == "leak":
+                leakguard.switch(user, f.get("on") == "1")
                 msg = "Saved."
             elif f.get("action") == "meaning" and admin:
                 meaning.switch(f.get("on") == "1", log)
@@ -1710,9 +1952,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 msg = "Saved."
             elif f.get("action") == "add" and admin:
                 name = f.get("name", "").strip()
-                if not re.fullmatch(r"[A-Za-z0-9._-]{2,32}", name):
-                    msg = "Use 2-32 letters, numbers, dots, dashes or underscores for the user name."
-                elif store.q("select 1 from users where name=?", (name,), one=True):
+                if not valid_name(name):
+                    msg = NAME_RULE
+                elif nbcore.safe_id(name).lower() in {nbcore.safe_id(n).lower() for (n,) in store.q("select name from users")}:     # they would share their folders
                     msg = "That user name is taken."
                 elif len(f.get("pw", "")) < 8 or f.get("pw") != f.get("pw2"):
                     msg = "The passwords must match and be at least 8 characters."
@@ -1763,62 +2005,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                  '<label>New password<input name="new" type="password" autocomplete="new-password" required></label>'
                  '<label>New password again<input name="new2" type="password" autocomplete="new-password" required></label>'
                  '<button>Change password</button></form>')
-        mem = reachdata.mem_load(user)
-        body += ('<h2 id="memory">Memory</h2><p>What Reach remembers about you between chats. It is added to every chat, '
-                 'and Reach adds to it when you tell it something worth keeping. You can change or delete anything here.</p>'
-                 f'<form method="post" action="/reach/account#memory"><input type="hidden" name="action" value="mem_toggle">'
-                 f'<input type="hidden" name="on" value="{"0" if mem["enabled"] else "1"}">'
-                 f'<p>Memory is <b>{"on" if mem["enabled"] else "off"}</b>. <button>{"Turn off" if mem["enabled"] else "Turn on"}</button></p></form>')
-        waiting = reachdata.mem_pending(user)
-        if waiting:
-            body += ("<h3>Waiting for your OK</h3><p>Reach wanted to remember these after reading web content. "
-                     "They are not used until you keep them.</p><ul class=\"plist mem\">" + "".join(
-                f'<li>{html.escape(w["text"])}' + (f' <small>(replaces: {html.escape(w["old"])})</small>' if w.get("old") else "") +
-                f'<form method="post" action="/reach/account#memory" class="inline"><input type="hidden" name="action" value="mem_keep">'
-                f'<input type="hidden" name="id" value="{html.escape(w["id"])}"><button>Keep</button></form>'
-                f'<form method="post" action="/reach/account#memory" class="inline"><input type="hidden" name="action" value="mem_discard">'
-                f'<input type="hidden" name="id" value="{html.escape(w["id"])}"><button class="link">Discard</button></form></li>'
-                for w in waiting) + "</ul>")
-        kept_items = [it for it in mem["items"] if not it.get("pending")]
-        if kept_items:
-            body += '<ul class="plist mem">' + "".join(
-                f'<li><form method="post" action="/reach/account#memory" class="inline"><input type="hidden" name="action" value="mem_edit">'
-                f'<input type="hidden" name="id" value="{html.escape(it["id"])}"><input name="text" value="{html.escape(it["text"])}" maxlength="500">'
-                f'<button>Save</button></form><form method="post" action="/reach/account#memory" class="inline"><input type="hidden" name="action" value="mem_del">'
-                f'<input type="hidden" name="id" value="{html.escape(it["id"])}"><button class="link">Delete</button></form>'
-                f'<small>{html.escape(it.get("updated", ""))}</small></li>' for it in kept_items) + "</ul>"
-        else:
-            body += "<p><i>Nothing remembered yet.</i></p>"
-        body += ('<form method="post" action="/reach/account#memory"><input type="hidden" name="action" value="mem_add">'
-                 '<label>Add something to remember<input name="text" maxlength="500" placeholder="For example: I live in the Netherlands and use metric units."></label>'
-                 '<button>Add</button></form>')
-        if mem["items"]:
-            body += ('<form method="post" action="/reach/account#memory" onsubmit="return confirm(\'Delete everything in your memory?\')">'
-                     '<input type="hidden" name="action" value="mem_clear"><button>Clear all memory</button></form>')
-
-        def skill_form(s):
-            new = s is None
-            s = s or {"name": "", "description": "", "body": "", "enabled": True}
-            return (f'<form method="post" action="/reach/account#skills"><input type="hidden" name="action" value="skill_save">'
-                    f'<input type="hidden" name="old" value="{html.escape(s["name"])}">'
-                    f'<label>Name<input name="name" value="{html.escape(s["name"])}" maxlength="40" required '
-                    f'placeholder="for example: newsletter-style"></label>'
-                    f'<label>When to use it (the model reads this to decide)<input name="description" '
-                    f'value="{html.escape(s["description"])}" maxlength="300" required></label>'
-                    f'<label>Instructions<textarea name="body" rows="10" required>{html.escape(s["body"])}</textarea></label>'
-                    f'<label class="check"><input type="checkbox" name="enabled" value="1"{" checked" if s.get("enabled", True) else ""}> '
-                    f'In use</label><button>{"Add skill" if new else "Save"}</button></form>'
-                    + ("" if new else
-                       f'<form method="post" action="/reach/account#skills" onsubmit="return confirm(\'Delete this skill?\')">'
-                       f'<input type="hidden" name="action" value="skill_del"><input type="hidden" name="old" value="{html.escape(s["name"])}">'
-                       f'<button class="link">Delete this skill</button></form>'))
-        body += ('<h2 id="skills">Skills</h2><p>Instruction packs Reach loads when a task matches: a house writing style, a '
-                 'research method, a checklist. Each chat (and the Reach App) sees the names and descriptions, and loads the '
-                 'instructions only when it needs them.</p>')
-        body += "".join(f'<details class="skill"><summary><b>{html.escape(s["name"])}</b>'
-                        f'{"" if s.get("enabled", True) else " <small>(not in use)</small>"}: {html.escape(s["description"])}'
-                        f'</summary>{skill_form(s)}</details>' for s in reachdata.skills_list(user))
-        body += f'<details class="skill"><summary><b>+ New skill</b></summary>{skill_form(None)}</details>'
+        # a damaged file of one part must not take the password and the update settings away
+        try:
+            body += self.account_memory(user)
+        except (OSError, ValueError) as e:
+            body += f'<h2 id="memory">Memory</h2><p class="msg">Your memory can\'t be read: {html.escape(str(e))}</p>'
+            if isinstance(e, ValueError):
+                body += ('<form method="post" action="/reach/account#memory" onsubmit="return confirm(\'Delete everything in your memory?\')"><input type="hidden" name="action" value="mem_clear"><button>Clear all memory</button></form>')
+        try:
+            body += self.account_skills(user)
+        except (OSError, ValueError) as e:
+            body += f'<h2 id="skills">Skills</h2><p class="msg">Your skills can\'t be read: {html.escape(str(e))}</p>'
         if admin:
             body += ("<h2>Accounts</h2><ul>" + "".join(f"<li>{html.escape(u)}{' (can add accounts)' if a else ''}, created {c}</li>" for u, a, c in users) +
                      '</ul><h2>Add an account</h2><form method="post"><input type="hidden" name="action" value="add">'
@@ -1833,7 +2030,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                  '<form method="post"><input type="hidden" name="action" value="depth"><label>When a question needs the web <select name="depth">'
                  + "".join(f'<option value="{k}"{" selected" if k == now else ""}>{t}</option>' for k, t in
                            (("ask", "ask me: quick or deep"), ("quick", "always quick"), ("deep", "always deep")))
-                 + '</select></label> <button>Save</button></form>')
+                 + '</select></label> ' + deepwork.form_html(user) + ' <button>Save</button></form>')
+        body += leakguard.page_html(user)
         body += fit_html()
         body += meaning.page_html(html.escape, admin)
         body += updater.page_html(html.escape, admin)
@@ -1928,16 +2126,14 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 f = self.form()
                 act = f.get("action")
                 if act == "save":
-                    p["name"] = " ".join(f.get("name", "").split())[:80] or p["name"]
-                    p["instructions"] = f.get("instructions", "").replace("\r\n", "\n")[:20000]
-                    reachdata.proj_save(user, p)
+                    reachdata.proj_change(user, pid, lambda m: m.update(name=" ".join(f.get("name", "").split())[:80] or m["name"],
+                                                                        instructions=f.get("instructions", "").replace("\r\n", "\n")[:20000]))
                     msg = "Saved."
                 elif act == "delfile":
                     reachdata.proj_delete_file(user, pid, f.get("name", ""))
                     msg = "File removed."
                 elif act == "remove_chat":
-                    p["chats"] = [c for c in p["chats"] if c != f.get("chat")]
-                    reachdata.proj_save(user, p)
+                    reachdata.proj_change(user, pid, lambda m: m.update(chats=[c for c in m["chats"] if c != f.get("chat")]))
                     msg = "Chat taken out of the project."
                 elif act == "delete":
                     reachdata.proj_delete(user, pid)
@@ -2011,7 +2207,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             if client == "code":
                 return reachdata.skills_block(user)
             if chat and re.fullmatch(r"[A-Za-z0-9-]{8,80}", chat) and first_text is not None:
-                # a saved chat: the date line, the import note and a per-chat snapshot of the account block (item D)
+                # a saved chat: the date line, the import note and a per-chat snapshot of the account block
                 parts.append(chat_started_line(user, chat))
                 if self.headers.get("X-Reach-Import") == "1":
                     self.take_pending_import(user, chat)
@@ -2033,21 +2229,6 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 if snap:
                     parts.append(snap)
                 return "\n\n".join(parts)
-            if chat and re.fullmatch(r"[A-Za-z0-9-]{8,80}", chat):
-                parts.append(chat_started_line(user, chat))
-                if self.headers.get("X-Reach-Import") == "1":
-                    self.take_pending_import(user, chat)
-                meta = nbcore.read_json(os.path.join(nbcore.nb_dir(user, chat), "meta.json"), {})
-                if meta.get("imported_file"):
-                    parts.append(f"The user imported the notebook file \"{meta['imported_file']}{nbcore.PACKAGE_EXT}\" into this chat: "
-                                 "it is now this chat's notebook (read it with notebook_read; its saved files are in this chat's files). "
-                                 "It was not attached as a file, so it isn't among the message attachments.")
-                want = self.headers.get("X-Reach-Project", "")
-                if want and re.fullmatch(r"[a-z0-9]{6,24}", want):
-                    reachdata.proj_set_chat(user, chat, want)
-                p = reachdata.proj_for_chat(user, chat)
-                if p:
-                    parts.append(reachdata.proj_block(user, p))
             mem = reachdata.mem_block(user)
             if mem:
                 parts.append(mem)
@@ -2066,16 +2247,18 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         msgs = obj.get("messages")
         if not isinstance(msgs, list):
             return body
-        TAINT[(user, chat)] = turn_has_web(msgs)
-        # item D: a chat gets the full tool list from its first request and it never changes, so loading a tool no
+        remember(TAINT, (user, chat), turn_has_web(msgs))
+        # a chat gets the full tool list from its first request and it never changes, so loading a tool no
         # longer makes the model server re-read the whole chat; the Reach App keeps the trimmed list
         trimmed = trim_tools(obj, client) if client != "chat" else prepare_chat_tools(obj)
         trimmed = block_page_tool_results(obj) or trimmed
+        if client == "chat":     # the Reach App's helpers send one task at a time and keep their own reasoning
+            trimmed = chatcontext.trim_reasoning(msgs, wants_summary(msgs)) or trimmed
         first_text = next((_text_of(m.get("content")) for m in msgs if isinstance(m, dict) and m.get("role") == "user"), "")
         extra = self.chat_context(user, chat, client, first_text if client == "chat" else None)
-        if not extra:
-            return json.dumps(obj, ensure_ascii=False).encode("utf-8") if trimmed else body
-        block = "\n\n=== Reach: this account and chat ===\n" + extra
+        block = chatcontext.coding_block(obj) + ("\n\n=== Reach: this account and chat ===\n" + extra if extra else "")
+        if not block:
+            return json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace") if trimmed else body      # half an emoji can't be encoded
         if msgs and msgs[0].get("role") == "system":
             c = msgs[0].get("content")
             if isinstance(c, list):
@@ -2085,7 +2268,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             msgs[0]["content"] = c
         else:
             msgs.insert(0, {"role": "system", "content": block.strip()})
-        return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        return json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace")
 
     # ---------- attached Office files ----------
     def convert_upload(self, user, query):
@@ -2154,6 +2337,9 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
     def api(self, user, sub, query):
         if self.command != "GET" and self.headers.get("X-Reach") != "1":
             return self.send_json({"error": "missing header"}, 403)
+        page_user = self.headers.get("X-Reach-User")      # a chat page that was open while someone else signed in
+        if page_user and urllib.parse.unquote(page_user) != user:
+            return self.send_json({"error": "signed in as another account"}, 401)
         if sub == "selftest":
             return self.send_json(pagecheck.PAGE_CHECK)
         if sub == "rank" and self.command == "POST":   # the Reach App's project search
@@ -2165,8 +2351,21 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                     obj = json.loads(self.body() or b"{}")
                 except ValueError:
                     obj = {}
+                if obj.get("stop"):
+                    return self.send_json({"ok": deepwork.stop(user, chat)})
                 return self.send_json({"ok": depth.choose(user, chat, obj.get("depth"), bool(obj.get("remember")))})
-            return self.send_json(depth.status(user, chat))
+            return self.send_json(deepwork.status(user, chat))
+        if sub == "leak":   # a call that waits because it holds private text: the card and the click
+            if self.command == "POST":
+                if urllib.parse.urlsplit(self.headers.get("Origin") or "").netloc.lower() != (self.headers.get("Host") or "-").lower():
+                    return self.send_json({"error": "not from Reach's own page"}, 403)
+                try:
+                    obj = json.loads(self.body() or b"{}")
+                except ValueError:
+                    obj = {}
+                return self.send_json({"ok": isinstance(obj, dict) and leakguard.answer(user, obj.get("id"), obj.get("send"))})
+            waiting = leakguard.pending(user, (query.get("have") or [""])[0].split(","))
+            return self.send_json({"pending": [{**p, "name": chat_name(user, p["chat"]) if p["chat"] else None} for p in waiting]})
         if sub == "me":
             return self.send_json({"user": user})
         if sub == "convert" and self.command == "POST":
@@ -2209,7 +2408,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 cid = conv.get("id")
                 if not cid:
                     return self.send_json({"error": "no id"}, 400)
-                name = conv.get("name") or ""
+                name = str(conv.get("name") or "").encode("utf-8", "replace").decode("utf-8")      # half an emoji can't be stored
                 with store.lock:
                     have = store.q("select last_modified from convs where user=? and id=?", (user, cid), one=True)
                     if have and have[0] > float(obj.get("base") or 0):   # changed by another device or a scheduled task
@@ -2217,13 +2416,21 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                     store.q("insert or replace into convs values(?,?,?,?,?)",
                             (user, cid, float(obj.get("stamp") or conv.get("lastModified") or 0), name, data.decode("utf-8")))
                     store.q("delete from deleted where user=? and id=?", (user, cid))
-                nb = nbcore.nb_dir(user, cid)
-                if os.path.isdir(nb) and name:
-                    nbcore.ensure(nb, name, cid)
+                try:
+                    nb = nbcore.nb_dir(user, cid)
+                    if os.path.isdir(nb) and name:
+                        nbcore.ensure(nb, name, cid)
+                except (OSError, ValueError) as e:      # the chat is saved; only its notebook's name waits
+                    log("notebook name:", type(e).__name__, e)
                 return self.send_json({"ok": True})
             if self.command == "DELETE":
-                store.q("delete from convs where user=? and id=?", (user, cid))
-                store.q("insert or replace into deleted values(?,?,?)", (user, cid, time.time()))
+                base, sent = query.get("base"), (query.get("sent") or [""])[0].split(",")
+                with store.lock:
+                    have = store.q("select last_modified from convs where user=? and id=?", (user, cid), one=True) if base else None
+                    if have and have[0] > float(base[0]) and have[0] not in [float(s) for s in sent if s]:
+                        return self.send_json({"error": "a newer version is in the account", "lm": have[0]}, 409)
+                    store.q("delete from convs where user=? and id=?", (user, cid))
+                    store.q("insert or replace into deleted values(?,?,?)", (user, cid, time.time()))
                 return self.send_json({"ok": True})
         if sub.startswith("sync/blob/"):
             kind = sub[len("sync/blob/"):]
@@ -2244,12 +2451,13 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             return self.send_json(managed_settings())
         if sub == "memory/pending":
             return self.send_json({"pending": reachdata.mem_pending(user)})
-        if sub == "marks":   # item F: the marks on a chat's answers (newest 10, from the last hour)
+        if sub == "marks":   # the marks on a chat's answers (newest 10, from the last hour)
             chat = (urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("chat") or [""])[0]
             if not re.fullmatch(r"[A-Za-z0-9-]{8,80}", chat):
                 return self.send_json({"marks": []})
             meta = nbcore.read_json(os.path.join(nbcore.nb_dir(user, chat), "meta.json"), {})
-            return self.send_json({"marks": [{"kind": m["kind"], "text": m["text"], "time": m["time"]} for m in meta.get("marks", [])][-10:]})
+            return self.send_json({"marks": [{"kind": m["kind"], "text": m["text"], "time": m["time"], "at": m["at"]} for m in meta.get("marks", [])
+                                             if (m.get("at") or 0) > time.time() - 3600][-10:]})
         if sub == "memory/resolve" and self.command == "POST":
             obj = json.loads(self.body() or b"{}")
             try:
@@ -2269,7 +2477,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         if sub in ("notebooks/of", "notebooks/delete") and self.command == "POST":
             ids = [str(i) for i in (json.loads(self.body() or b"{}").get("ids") or [])][:2000]
             job = running_job()
-            busy = {job.chat} if job else set()
+            busy = ({job.chat} if job else set()) | deepwork.running(user)
             if sub == "notebooks/of":   # which of these chats have a notebook of their own that can go with them
                 return self.send_json({"ids": [i for i in ids if nbcore.own_notebook(user, i) and i not in busy]})
             # only ever sent by a click on "Delete notebook" (reach.js); a chat's own deletion never comes here
@@ -2277,12 +2485,10 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             for i in ids:
                 try:
                     (gone if i not in busy and nbcore.delete_notebook(user, i) else kept).append(i)
-                except OSError as e:
-                    log("notebook not deleted:", type(e).__name__, e.strerror)
+                except (OSError, ValueError, sqlite3.Error) as e:
+                    log("notebook not deleted:", type(e).__name__, e)
                     kept.append(i)
             return self.send_json({"deleted": gone, "kept": kept})
-        if sub == "notebook-id":
-            return self.send_json({"exists": os.path.isdir(nbcore.nb_dir(user, (query.get("chat") or [""])[0]))})
         return self.send_json({"error": "unknown"}, 404)
 
     # ---------- the Reach App (desktop app) ----------
@@ -2290,11 +2496,6 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         if sub == "version":   # older apps asked the server; the Reach App now updates from the GitHub releases
             return self.send_json({"version": None})
         if sub == "config":
-            try:
-                with open(CODE_SYSTEM, encoding="utf-8-sig") as f:
-                    system = f.read().strip()
-            except OSError:
-                system = "You are Reach Research/Code, a coding agent."
             m = managed_settings()
             try:
                 tools = [t["definition"] for t in upstream_json("GET", "/tools", timeout=30)
@@ -2302,29 +2503,9 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             except Exception as e:  # noqa: BLE001
                 log("code config: tool list failed:", e)
                 tools = []
-            return self.send_json({"user": user, "model": "reach-research-code", "system": system,
+            return self.send_json({"user": user, "model": "reach-research-code",
                                    "compactionPrompt": m.get("compactionPrompt", ""), "compactAtPercent": m.get("agenticAutoCompactBudgetPercent", 60),
                                    "contextTokens": CTX_LIMIT, "serverTools": tools})
-        if sub == "sessions":
-            rows = store.q("select id, title, project, pc, updated from code_sessions where user=? order by updated desc limit 200", (user,))
-            return self.send_json([{"id": i, "title": t, "project": p, "pc": pc, "updated": u} for i, t, p, pc, u in rows])
-        if sub == "session":
-            sid = (query.get("id") or [""])[0]
-            if self.command == "GET":
-                row = store.q("select data from code_sessions where user=? and id=?", (user, sid), one=True)
-                return self.send_bytes(200, (row[0] if row else "null").encode("utf-8"), "application/json; charset=utf-8")
-            if self.command == "PUT":
-                raw = self.body()
-                obj = json.loads(raw)
-                if not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", str(obj.get("id", ""))):
-                    return self.send_json({"error": "bad id"}, 400)
-                store.q("insert or replace into code_sessions values(?,?,?,?,?,?,?)",
-                        (user, obj["id"], time.time(), str(obj.get("title") or "")[:200], str(obj.get("project") or "")[:400],
-                         str(obj.get("pc") or "")[:100], raw.decode("utf-8")))
-                return self.send_json({"ok": True})
-            if self.command == "DELETE":
-                store.q("delete from code_sessions where user=? and id=?", (user, sid))
-                return self.send_json({"ok": True})
         return self.send_json({"error": "unknown"}, 404)
 
     def code_page(self, user, path, query):
@@ -2354,8 +2535,6 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 f'<tr><td><a href="/reach/code?id={urllib.parse.quote(i)}">{html.escape(t or "(untitled)")}</a></td>'
                 f'<td>{html.escape(p or "")}</td><td>{html.escape(pc or "")}</td><td>{time.strftime("%Y-%m-%d %H:%M", time.localtime(u))}</td></tr>'
                 for i, t, p, pc, u in rows) + "</table>"
-        else:
-            body += "<p>No Reach App sessions yet.</p>"
         return self.send_html(page("Reach App", body, user))
 
     # ---------- notebooks ----------
@@ -2378,7 +2557,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         if not os.path.isdir(path):
             return self.send_html(page("Notebook", "<p>This chat has no notebook yet.</p>", user), 404)
         if len(parts) == 3 and parts[1] == "file":
-            fp = nbcore.file_path(path, urllib.parse.unquote(parts[2]))
+            fp = nbcore.stored(os.path.join(path, "files"), urllib.parse.unquote(parts[2]))
             if not os.path.isfile(fp):
                 return self.send_bytes(404, b"not found", "text/plain")
             ext = os.path.splitext(fp)[1].lower()
@@ -2400,7 +2579,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         log = nbcore.searches(path)[-40:]
         if log:
             body += "<h2>Latest searches</h2><ol reversed>" + "".join(
-                f"<li>{html.escape(s.get('engine', ''))}: {html.escape(s.get('query', ''))} <small>({len(s.get('results', []))} results, {s.get('time', '')})</small></li>"
+                f"<li>{html.escape(str(s.get('engine', '')))}: {html.escape(str(s.get('query', '')))} <small>({len(s['results']) if isinstance(s.get('results'), list) else 0} results, {html.escape(str(s.get('time', '')))})</small></li>"
                 for s in reversed(log)) + "</ol>"
         meta = nbcore.read_json(os.path.join(path, "meta.json"), {})
         return self.send_html(page(meta.get("name", "Notebook"), body, user))
@@ -2429,7 +2608,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
 
                         def work(task=t):
                             try:
-                                with SCHED_LOCK:
+                                with SCHED_JOB_LOCK if task["kind"] == "research" else SCHED_LOCK:
                                     run_scheduled(user, task)
                             finally:
                                 SCHED_RUNNING.pop((user, task["id"]), None)
@@ -2560,7 +2739,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         url = urllib.parse.urlsplit(self.path)
         body = self.body() if self.command in ("POST", "PUT", "PATCH", "DELETE") else None
         tool, params, chat = None, None, self.headers.get("X-Conversation-Id")
-        self._depth = self._asked = None
+        self._depth = self._asked = self._part = None
         self._opened_before = ()
         service = user == SERVICE_USER
         if service and not url.path.startswith("/v1/"):
@@ -2574,22 +2753,40 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 if repeated:
                     log("repeat check:", tool, "not run a third time for", user)
                     return self.send_json({"plain_text_response": repeated})
-                problem = tool_url_problem(tool, params)
+                if free_engine(tool, params):
+                    obj["params"] = params
+                    body = json.dumps(obj).encode("utf-8")
+                part = None if obj.get("stream") else page_part(user, tool, params)
+                if client == "chat" and not service:      # a finished quick search: before anything is asked, looked up or visited
+                    said = depth.spent(user, chat, tool)
+                    if said:
+                        return self.send_json({"plain_text_response": said})
+                held = None if part and part.known else leakguard.hold(user, chat, tool, params, gone=client_gone(self.connection))   # before the address is looked up
+                if held:
+                    return self.send_json({"plain_text_response": held})
+                problem = tool_url_problem(tool, params, client_gone(self.connection), part and part.known)
                 if problem:
-                    log("refused", tool, "for", user, "(address on this PC or the home network)")
+                    uncount(user, chat, tool, params)
+                    if problem == netguard.REFUSAL:
+                        log("refused", tool, "for", user, "(address on this PC or the home network)")
                     return self.send_json({"plain_text_response": problem})
                 if client == "chat" and not service:
                     said, self._depth = depth.before(user, chat, tool, params, client_gone(self.connection))
                     if said:
                         self._depth = None
                         return self.send_json({"plain_text_response": said})
+                    if self._depth and self._depth["depth"] == "deep" and self.deep_work(user, chat, tool, params):
+                        return
                 if tool in depth.LONG_RUNS:
                     self._opened_before = nbcore.glance(depth.PROGRESS, {}).get("opened") or ()
                 if is_web_tool(tool):
-                    TAINT[(user, chat)] = True
+                    remember(TAINT, (user, chat), True)
+                if part:
+                    self._part = part
+                    body = json.dumps({**obj, "params": part.whole(params)}).encode("utf-8")
                 if tool and needs_ctx(tool):
                     params["_ctx"] = tool_ctx(user, chat, client)
-                    if tool.startswith("memory_") and TAINT.get((user, chat)):
+                    if tool.startswith("memory_") and TAINT.get((user, chat), True):
                         params["_ctx"]["untrusted"] = True
                     obj["params"] = params
                     body = json.dumps(obj).encode("utf-8")
@@ -2609,15 +2806,26 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             # project instructions, memory and skills; and only the tools this chat needs
             body = self.add_context(body, user, chat, client)
             headers["Content-Length"] = str(len(body))
-            if client == "chat" and chat and re.fullmatch(r"[A-Za-z0-9-]{8,80}", chat):
-                try:   # item F: the turn for the repeat check, the user's words for the notebook, and the answer checks
+            if chat and re.fullmatch(r"[A-Za-z0-9-]{8,80}", chat):
+                try:   # the turn for the repeat check, the user's words for the notebook, and the answer checks
                     msgs = json.loads(body).get("messages") or []
-                    turn_seen(user, chat, msgs)
-                    self._asked = depth.question(user, chat, msgs, _text_of)
-                    save_user_message(user, chat, msgs)
-                    self._check_ctx = (user, chat, msgs)
+                    summary = wants_summary(msgs)     # the page's own request, not a question of the user
+                    if not summary:
+                        turn_seen(user, chat, msgs)
+                    if client == "chat":
+                        leakguard.note(user, chat, msgs)
+                        self._asked = depth.question(user, chat, msgs, _text_of)
+                        if not summary:
+                            save_user_message(user, chat, msgs)
+                            self._check_ctx = (user, chat, msgs)
                 except (ValueError, OSError) as e:
-                    log("item F:", e)
+                    log("answer checks:", e)
+        done = deepwork.answer_for(self._asked, self._check_ctx[2]) if self._asked and self._check_ctx else None
+        if done:        # a deep search has written the answer to this question
+            try:
+                return self.give_answer(done, re.search(rb'"stream"\s*:\s*true', body))
+            finally:
+                depth.answered(self._asked)
         self._ceiling = False
         if self.command == "POST" and url.path in MODEL_PATHS and body:
             try:   # hang fix: a non-streamed request with no limit of its own gets the ceiling; streamed ones are untouched
@@ -2642,6 +2850,75 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             if use:
                 use.__exit__()
 
+    def deep_work(self, user, chat, tool, params):
+        """Deep: the whole question is researched here (deepwork.py), in place of the call that asked for the web. The chat's own
+        request to the model has ended, so the model is free for it. True when the call has been answered."""
+        t = self._depth
+        if not deepwork.settings(user)["on"]:
+            return False
+        run, new = deepwork.begin(t, user, chat, params, upstream_json, run_tool, log, CTX_LIMIT)
+        if not run or run.ended.is_set() and not run.answer:        # nothing to work on, or it couldn't be done: the model searches by itself
+            return False
+        self._depth = None
+        depth.give_back(t, tool)
+        if not new:
+            self.send_json({"plain_text_response": "Not run: the deep search for this question covers it. Its result stands in the answer to the other call."})
+            return True
+        remember(TAINT, (user, chat), True)
+        left = client_gone(self.connection)
+        run.start(lambda: "asked" if not depth.current(user, chat, t) else "closed" if left() else "")
+        # A space now and then in front of the answer: nothing on the way takes the connection for a dead one, and a closed page shows.
+        self.send_response(200)
+        for k, v in (("Content-Type", "application/json; charset=utf-8"), ("Cache-Control", "no-store"), ("Transfer-Encoding", "chunked")):
+            self.send_header(k, v)
+        try:
+            self.end_headers()
+            beat = time.time()
+            while not run.ended.wait(1):
+                if time.time() - beat > 20:
+                    beat = time.time()
+                    self.chunk(b" ")
+            self.chunk(json.dumps({"plain_text_response": run.result()}).encode("utf-8"))
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except OSError:                 # the page was closed
+            run.stop("closed")
+            self.close_connection = True
+        return True
+
+    def chunk(self, data):
+        self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
+        self.wfile.flush()
+
+    def give_answer(self, text, stream):
+        """The answer of a deep search, in place of one from the model, with the checks and marks that any answer gets."""
+        user, chat, msgs = self._check_ctx
+        known = citecheck.Sources(nbcore.nb_dir(user, chat), msgs, _text_of)
+        mine = self._asked["run"].pages.mine        # also the pages that aren't in the chat's log, as their address held private text
+        known.read.update(mine)
+        known.web = known.web or bool(mine)
+        if stream:
+            self.send_response(200)
+            for k, v in (("Content-Type", "text/event-stream"), ("Cache-Control", "no-store"), ("Transfer-Encoding", "chunked")):
+                self.send_header(k, v)
+            self.end_headers()
+            marks = citecheck.Stream(known, log) if known.web else None
+            for event in deepwork.events(text):
+                data = marks.feed(event) if marks else event
+                if data:
+                    self.chunk(data)
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        else:
+            if known.web:
+                text = known.text(text, {}) + known.footer()
+            self.send_json({"object": "chat.completion", "created": int(time.time()), "model": "reach-research-code",
+                            "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": text}}]})
+        try:
+            answer_marks(user, chat, msgs, text, [], mine.values())
+        except Exception as e:  # noqa: BLE001
+            log("answer check:", e)
+
     def page_index(self, raw):
         """The chat page's index with Reach's settings, styles and scripts added (live, or from the copy)."""
         data = raw.decode("utf-8", "replace")
@@ -2651,6 +2928,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         data = re.sub(r"<head([^>]*)>", lambda m: m.group(0) + boot, data, count=1)
         data = re.sub(r'<link[^>]+rel="(?:icon|apple-touch-icon)"[^>]*>', "", data)
         inject = (ICON_LINKS + '<link rel="stylesheet" href="/reach/static/reach.css">'
+                  '<script src="/reach/static/reach-leak.js"></script>'
                   '<script src="/reach/static/reach.js"></script>'
                   '<script src="/reach/static/reach-code.js"></script>')
         data = data.replace("</head>", inject + "</head>", 1)
@@ -2661,7 +2939,28 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         m = re.search(COOKIE + r"=([A-Za-z0-9_-]+)", self.headers.get("Cookie", ""))
         return m.group(1) if m else None
 
+    def tool_answer(self, user, chat, tool, params, status, raw, ctype, logging):
+        """The whole answer of a tool, with Reach's own notes."""
+        out = raw
+        if self._depth:
+            unread = tool in depth.PAGES and (status != 200 or citecheck.failed(raw.decode("utf-8", "replace")))
+            note, self._depth = depth.after(self._depth, unread), None
+            try:
+                j = json.loads(raw) if note else None
+                if j and isinstance(j.get("plain_text_response"), str):
+                    out = json.dumps({**j, "plain_text_response": j["plain_text_response"] + "\n\n" + note}).encode()
+            except (ValueError, AttributeError):
+                pass
+        try:
+            if logging and status == 200:
+                log_tool(user, chat, tool, params, raw.decode("utf-8", "replace"), self._opened_before)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+        return self.send_bytes(status, out, ctype)
+
     def _proxy(self, user, url, body, headers, tool, params, chat, use):
+        if self._part and self._part.known:         # a page that was read a moment ago: no new visit
+            return self.tool_answer(user, chat, tool, params, 200, self._part.answer(), "application/json; charset=utf-8", True)
         conn = http.client.HTTPConnection(*UPSTREAM, timeout=6 * 3600)
         closer = None
         if self.command == "POST" and url.path in MODEL_PATHS and not re.search(rb'"stream"\s*:\s*true', body or b""):
@@ -2677,6 +2976,8 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 closer.end()
                 if closer.fired:
                     return
+            if "reach-signout=1" in url.query:      # the page that signs out comes from there
+                return self.redirect("/reach/logout")
             return self.send_html(page("Reach is starting", "<p>The model is still loading (or stopped). Wait a moment and refresh.</p>"), 502)
         ctype = r.getheader("Content-Type", "")
         is_index = self.command == "GET" and "text/html" in ctype and url.path in ("/", "/index.html")
@@ -2694,24 +2995,11 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                     import gzip
                     raw = gzip.decompress(raw)
                 return self.send_bytes(r.status, self.page_index(raw), ctype)
-            if self._depth:
+            if self._depth or self._part or tool in PACED and "event-stream" not in ctype:
                 raw = upstream(r.read)
-                unread = tool in depth.PAGES and (r.status != 200 or citecheck.failed(raw.decode("utf-8", "replace")))
-                note, self._depth = depth.after(self._depth, unread), None
-                try:
-                    j = json.loads(raw) if note and not r.getheader("Content-Encoding") else None
-                    if j and isinstance(j.get("plain_text_response"), str):
-                        out = json.dumps({**j, "plain_text_response": j["plain_text_response"] + "\n\n" + note}).encode()
-                    else:
-                        out = raw
-                except (ValueError, AttributeError):
-                    out = raw
-                try:
-                    if logging and r.status == 200:
-                        log_tool(user, chat, tool, params, raw.decode("utf-8", "replace"), self._opened_before)
-                except Exception:  # noqa: BLE001
-                    traceback.print_exc()
-                return self.send_bytes(r.status, out, ctype)
+                if tool in PACED and "event-stream" not in ctype:
+                    raw = visited(tool, params, self._part, raw)
+                return self.tool_answer(user, chat, tool, params, r.status, raw, ctype, logging)
             ctx = getattr(self, "_check_ctx", None)
             if ctx and r.status == 200 and "json" in ctype and not (r.getheader("Content-Encoding") or ""):
                 raw = upstream(r.read)
@@ -2847,38 +3135,21 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = False
 
 
-def is_admin(user):
-    row = store.q("select admin from users where name=?", (user,), one=True)
-    return bool(row and row[0])
+NAME_RULE = "Use 2-32 letters, numbers, dots, dashes or underscores for the user name, with a letter or number first and last."
 
 
-def check_password_again(user, pw):
-    """Admin actions ask for the signed-in account's password again (merge, built-in tools fix 3). Wrong tries count
-    toward the same 15-minute lockout as signing in. The password is never stored or logged. Raises PermissionError."""
-    key = (user or "").strip().lower()
-    lock = ACCOUNT_FAILS.get(key, [0, 0.0])
-    if lock[0] >= ACCOUNT_LOCK_TRIES and time.time() - lock[1] < ACCOUNT_LOCK_SECONDS:
-        raise PermissionError("Too many wrong passwords for this account. Try again in 15 minutes.")
-    row = store.q("select pw from users where name=?", (user,), one=True)
-    if row and isinstance(pw, str) and pw and check_pw(pw, row[0]):
-        ACCOUNT_FAILS.pop(key, None)
-        return
-    if lock[0] >= ACCOUNT_LOCK_TRIES:
-        lock = [0, 0.0]
-    ACCOUNT_FAILS[key] = [lock[0] + 1, time.time()]
-    if lock[0] + 1 >= ACCOUNT_LOCK_TRIES:
-        log("sign-in locked for 15 minutes after", ACCOUNT_LOCK_TRIES, "wrong passwords:", key[:32])
-    time.sleep(1)
-    raise PermissionError("Enter your password to confirm." if not pw else "That password is wrong.")
+def valid_name(name):
+    """A new account's name. It also names folders, so it must stay itself there. Older accounts aren't checked."""
+    return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,30}[A-Za-z0-9]", name)
+                and not re.fullmatch(r"(con|prn|aux|nul|com\d|lpt\d)(\..*)?|local|unsorted", name, re.I))
 
 
 def main():
     srv = Server(LISTEN, Handler)
     store.q("delete from sessions where expires<?", (time.time(),))
     threading.Thread(target=clean_loop, daemon=True, name="clean").start()
-    if True:   # read by reach-server.ps1 stop (each install has its own data folder)
-        with open(os.path.join(DATA, "gateway.pid"), "w", encoding="utf-8") as f:
-            f.write(str(os.getpid()))
+    with open(os.path.join(DATA, "gateway.pid"), "w", encoding="utf-8") as f:      # read by reach-server.ps1 stop
+        f.write(str(os.getpid()))
     log(f"Reach gateway on http://{LISTEN[0]}:{LISTEN[1]} -> model server {UPSTREAM[0]}:{UPSTREAM[1]}")
     if os.environ.get("REACH_NO_SCHEDULER") != "1":   # test copies never run scheduled tasks
         threading.Thread(target=scheduler_loop, daemon=True, name="scheduler").start()
@@ -2887,7 +3158,10 @@ def main():
 
     def all_texts():
         for (name,) in store.q("select name from users"):
-            yield from (it["text"] for it in reachdata.mem_load(name)["items"] if not it.get("pending"))
+            try:
+                yield from [it["text"] for it in reachdata.mem_load(name)["items"] if not it.get("pending")]
+            except (OSError, ValueError) as e:      # a damaged file: the rest of this account, and the others, go on
+                log("search by meaning: memory of", name, "left out:", type(e).__name__)
             yield from (r[3] for r in nbcore.book_texts(name))
             yield from (r[5] for r in reachdata.chat_texts(name))
     threading.Thread(target=meaning.loop, args=(lambda: not BUSY and running_job() is None and not SCHED_RUNNING, all_texts, log),
@@ -2921,7 +3195,7 @@ def upstream_text(path):
 
 
 def page_self_test_loop():
-    """U4 / list 4 B13: once the model server is up, check that the chat page still has everything Reach's add-ons
+    """Once the model server is up, check that the chat page still has everything Reach's add-ons
     rely on; again every 6 hours (a llama.cpp update replaces the page)."""
     while True:
         if pagecheck.page_self_test(upstream_text, log)["ok"] is None:
@@ -2933,11 +3207,12 @@ def page_self_test_loop():
 def create_admin_from_stdin():
     """Used by the installer: the first account's name and password arrive as one JSON line on stdin (never on the
     command line, so they don't show in the process list). Refuses if any account exists."""
-    f = json.loads(sys.stdin.readline())
+    line = sys.stdin.readline()
+    f = json.loads(line[max(line.find("{"), 0):])      # on a Windows set to UTF-8 the installer's line begins with a byte-order mark
     name, pw = str(f.get("name", "")).strip(), str(f.get("pw", ""))
     if user_count() > 0:
         print("an account already exists"); sys.exit(2)
-    if not re.fullmatch(r"[A-Za-z0-9._-]{2,32}", name) or len(pw) < 8:
+    if not valid_name(name) or len(pw) < 8:
         print("the user name or password isn't valid"); sys.exit(3)
     store.q("insert into users values(?,?,?,?)", (name, hash_pw(pw), 1, nbcore.now()))
     print("account created")

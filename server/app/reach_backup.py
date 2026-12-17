@@ -5,7 +5,7 @@ Each run makes one dated folder under the backups folder (<data>\\backups unless
   reach.db          VACUUM INTO copy, with the sessions table emptied (sign-in tokens are never copied)
   reach-data.zip    <data>\\reach-data without reach.db and without keys, passwords or tokens (EXCLUDED below)
   server.ini        the settings, with the values of keys left out
-  notebook.zip      <data>\\notebook
+  notebook.zip      <data>\\notebook, without the kept text of web pages (deepwork.py)
   manifest.json     row counts per table, the file list of each zip, what was left out and what could not be read
 
 To look into a backup or get something back: python reach_backup.py restore <dated folder> <new empty folder>
@@ -13,11 +13,13 @@ To look into a backup or get something back: python reach_backup.py restore <dat
 When: once a day at a quiet moment from 03:30, never while an answer is in progress. If the last good backup is
 more than 24 hours old (the PC was off at night), at the next quiet moment after start. If the backup folder's
 drive isn't there, the run is skipped with one log line."""
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))     # the Python that Reach installs doesn't look there by itself
 import paths  # noqa: E402
 import datetime
 import fnmatch
 import json
-import os
 import re
 import shutil
 import sqlite3
@@ -36,7 +38,7 @@ MAX_AGE_H = 24
 # accounts' own files, and those are kept whatever they are called.
 EXCLUDED = ["reach.db", "reach.db-*", "*key*", "*.key", "*password*", "*passwd*", "*.pw", "*token*", "*secret*",
             "test-account*", "*.flag", "*.pid"]
-REBUILT = ["index.db", "index.db-*", "meaning.db", "meaning.db-*"]      # search indexes, made again from the rest
+REBUILT = ["index.db", "index.db-*", "meaning.db", "meaning.db-*", "locks"]      # search indexes, made again from the rest
 EMPTIED_TABLES = ["sessions"]
 LOCK = threading.Lock()
 
@@ -93,7 +95,11 @@ def _zip(src, dest_zip, left_out, failed):
     """Zips a folder; names left out on purpose and files that could not be read are added to the two lists."""
     files, top = [], os.path.basename(src)
     with zipfile.ZipFile(dest_zip, "w", zipfile.ZIP_DEFLATED) as z:
-        for root, _, names in os.walk(src):
+        for root, folders, names in os.walk(src):
+            if root == src and "locks" in folders:
+                folders.remove("locks")         # empty files that only mark who is saving
+            if src == NOTEBOOK and os.path.relpath(root, src).count(os.sep) == 1 and "pages" in folders:
+                folders.remove("pages")         # in a chat's folder: web pages, opened again when they are needed
             for n in names:
                 full = os.path.join(root, n)
                 rel = os.path.relpath(full, src)
@@ -185,13 +191,10 @@ def restore_to(folder, dest):
     """Unpack the backup in `folder` into `dest` (a new or empty folder) and check it. Returns a list of problems
     (empty = good)."""
     real = lambda p: os.path.normcase(os.path.realpath(p))  # noqa: E731
-    subs = [os.path.join(dest, "reach-data"), os.path.join(dest, "notebook")]
-    for p in [dest, *subs]:
-        if any(real(p) == real(x) or real(p).startswith(real(x) + os.sep) for x in (DATA, NOTEBOOK)):
-            raise ValueError("A backup is never unpacked over the data Reach is using. Name another folder.")
-    for p in subs:
-        if os.path.exists(p) and (not os.path.isdir(p) or os.listdir(p)):
-            raise ValueError(f"{p} already has something in it. Name a new or empty folder.")
+    if any(real(dest) == real(x) or real(dest).startswith(real(x) + os.sep) for x in (paths.ROOT, DATA, NOTEBOOK, paths.SETTINGS)):
+        raise ValueError("A backup is never unpacked into the data folder Reach is using. Name another folder.")
+    if os.path.exists(dest) and (not os.path.isdir(dest) or os.listdir(dest)):
+        raise ValueError(f"{dest} already has something in it. Name a new or empty folder.")
     with open(os.path.join(folder, "manifest.json"), encoding="utf-8") as f:
         man = json.load(f)
     os.makedirs(os.path.join(dest, "reach-data"), exist_ok=True)
@@ -272,7 +275,6 @@ def page_line():
 
 
 if __name__ == "__main__":
-    import sys
     if len(sys.argv) != 4 or sys.argv[1] != "restore":
         sys.exit("python reach_backup.py restore <dated backup folder> <new empty folder>")
     try:

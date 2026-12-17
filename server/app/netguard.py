@@ -137,10 +137,12 @@ def safe_get(url, headers=None, limit=20_000_000, timeout=40, hops=5):
     raise OSError("Too many redirects.")
 
 
-def check_redirects(url, hops=5, timeout=8):
+def check_redirects(url, hops=5, timeout=8, seen=None, stop=None):
     """Return None if url and every redirect after it are allowed, else the refusal text.
-    Network trouble here is not a refusal: the tool itself then reports what went wrong."""
-    for _ in range(hops + 1):
+    Network trouble here is not a refusal: the tool itself then reports what went wrong.
+    seen (a dict) gets the last address, its status and its Retry-After.
+    stop(address), asked before each redirect is followed, returns the text to stop with, or None."""
+    for n in range(hops + 1):
         try:
             u = urllib.parse.urlsplit(str(url).strip())
             u.port  # noqa: B018      raises for a port that isn't one
@@ -148,6 +150,9 @@ def check_redirects(url, hops=5, timeout=8):
             return REFUSAL
         if not url_allowed(url):
             return REFUSAL
+        said = stop(url) if stop and n else None
+        if said:
+            return said
         conn = None
         try:
             ips = _checked_ips(u)
@@ -156,7 +161,10 @@ def check_redirects(url, hops=5, timeout=8):
             conn = _open(u, ips, timeout)
             conn.request("GET", _path(u), headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0 Safari/537.36",
                                                    "Accept": "*/*", "Range": "bytes=0-0"})
-            loc = _location(conn.getresponse())
+            r = conn.getresponse()
+            loc = _location(r)
+            if seen is not None:
+                seen.update(url=url, status=r.status, retry_after=r.getheader("Retry-After"))
         except (OSError, http.client.HTTPException, ValueError):
             return None
         finally:

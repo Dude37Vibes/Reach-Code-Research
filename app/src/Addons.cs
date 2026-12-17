@@ -21,6 +21,8 @@ namespace ReachCode
         static List<ReachShared.Release.Addon> listed = new List<ReachShared.Release.Addon>();   // of the running version's release
         static readonly Dictionary<string, string> errors = new Dictionary<string, string>();
         static string working;
+        /// <summary>An add-on is being downloaded or installed.</summary>
+        public static bool Working { get { lock (L) return working != null; } }
 
         public static string Root { get { return Path.Combine(Paths.Local, "addons"); } }
         public static string Folder(string id) { return Path.Combine(Root, id); }
