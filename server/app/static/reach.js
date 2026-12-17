@@ -16,8 +16,11 @@
       .catch((e) => { throw Object.assign(new Error('Reach can’t be reached (' + e.message + ')'), { away: true }); });
     if (r.status === 401) { location.href = '/reach/login'; throw new Error('signed out'); }
     if (r.status === 409) return { conflict: true, ...(await r.json()) };
+    if (r.status === 304) return { unchanged: true };          // asked with the tag of what this page has
     if (!r.ok) throw new Error(path + ' ' + r.status);
-    return r.json();
+    const out = await r.json(), tag = r.headers.get('ETag');
+    if (tag && out && typeof out === 'object' && !Array.isArray(out)) Object.defineProperty(out, 'etag', { value: tag });
+    return out;
   };
   const chatId = () => { const m = (location.pathname + location.hash).match(/\/chat\/([^/?#]+)/); return m ? decodeURIComponent(m[1]) : null; };
 
@@ -175,7 +178,7 @@
   function within(a, b) {
     const want = words(a);
     let i = 0;
-    for (const w of words(b)) if (i < want.length && w === want[i]) i++;
+    for (const w of words(b)) if (i < want.length && (w === want[i] || i === want.length - 1 && w.startsWith(want[i]))) i++;      // the last word may have been cut off
     return want.length > 0 && i === want.length;
   }
   // the id of the user message that this model request asks: only when its text is that of the request's last user message
@@ -200,13 +203,13 @@
   }
   // The answer is in the chat already: this page's waiting reply goes, and the page shows the account's version. By itself only
   // when nothing would be lost: no typed text, no other reply, no attachment, no question card. True: the page loads anew.
-  function dropReply(chat) {
+  function dropReply(chat, said) {
     deepChats.delete(chat);
     try { sessionStorage.setItem('reach.dropped', JSON.stringify([...new Set([...JSON.parse(sessionStorage.getItem('reach.dropped') || '[]'), chat])].slice(-20))); } catch (e) { /* the copy check then decides */ }
     const others = [...replies.keys()].some((k) => k !== chat);
     const held = document.querySelector('#reach-leak .card, #reach-leak button, .rc-card:not(.info), #reach-depth[data-kind="ask"]');
     if (!typedText() && !others && !held && !hasAttachment() && !unloading) { sessionStorage.setItem('reach.reopen', chat); stopped = true; location.reload(); return true; }
-    notice('A deep search finished while this page was away. Its answer is in your account; refresh to see it.');
+    notice(said || 'A deep search finished while this page was away. Its answer is in your account; refresh to see it.');
     return false;
   }
   const replyGone = (chat) => { if (dropReply(chat)) return new Promise(() => {}); throw new DOMException('The answer is in the chat already.', 'AbortError'); };
@@ -217,7 +220,7 @@
   }
   // After the call broke: only a call that the depth API names as this question's deep search waits for its end. Right after
   // the network broke the server often can't be asked either: then the page asks again, as long as it takes when this chat
-  // was known to have a search at work, else for 20 s. The first answer decides.
+  // was known to have a search at work, else for up to 30 minutes (see below). The first answer decides.
   async function resumeDeep(chat, q, signal, err) {
     if (!q) throw err;
     // without the network it waits as long as a deep search can run (30 minutes): the page may not know yet that the call
@@ -363,9 +366,7 @@
           } catch (e) { /* again */ }
           await wait(1500);
         }
-        // the page saves the answer to the account itself: again a little later too, because the chat page writes the
-        // finished reply to its own store only after the stream has ended (a save that sees no change sends nothing)
-        for (const ms of [0, 3000, 10000]) setTimeout(() => inTurn(push, true).catch(() => {}), ms);
+        saveWritten(chat);          // the page saves the answer to the account itself
       }, () => {});
     }, () => {});
     if (RC && chat) p.then((r) => { if (r.ok && r.body) return noteCalls(r.clone(), chat, signalOf(input, init)); }).catch(() => {});
@@ -506,10 +507,11 @@
     if (!el) { el = document.createElement('div'); el.id = 'reach-wait'; el.setAttribute('role', 'status'); document.body.appendChild(el); }
     const who = String(b.using || 'another request').replace(/[<>&"]/g, '');
     const more = b.ahead > 1 ? ` (${b.ahead} requests ahead)` : '';
-    el.innerHTML = `<span class="dot"></span>Waiting for the model: <b>${who}</b> is using it${more}. Your message starts as soon as it finishes.` +
-      (b.deep_chat ? ' <button class="reach-deep-stop">Stop that search and show what it found</button>' : '');
+    el.innerHTML = `<span class="dot"></span>Waiting for the model: <b>${who}</b> ${b.reply_chat ? 'still goes on and ' : ''}is using it${more}. Your message starts as soon as it finishes.` +
+      (b.deep_chat ? ' <button class="reach-deep-stop">Stop that search and show what it found</button>' : '') +
+      (b.reply_chat ? ' <button class="reach-deep-stop">Stop that reply and keep what there is</button>' : '');
     const ds = el.querySelector('.reach-deep-stop');
-    if (ds) ds.onclick = () => { ds.disabled = true; depthPost(b.deep_chat, { stop: true, why: 'user' }).catch(() => { ds.disabled = false; }); };
+    if (ds) ds.onclick = () => { ds.disabled = true; if (b.reply_chat) { window.__reachReplies.stop(b.reply_chat); return; } depthPost(b.deep_chat, { stop: true, why: 'user' }).catch(() => { ds.disabled = false; }); };
   }
   const stateKey = () => 'reach.sync.' + user;
   const saveState = () => localStorage.setItem(stateKey(), JSON.stringify(state));
@@ -524,6 +526,7 @@
       <div id="reach-menu-list" hidden>
         <a href="#" id="reach-proj-link">Project: none</a>
         <a id="reach-nb-link" target="_blank">This chat's notebook</a>
+        <a href="#" id="reach-export-link">Save this chat as Word or PDF</a>
         <a href="/reach/projects" target="_blank">Projects</a>
         <a href="/reach/pages" target="_blank">Live pages</a>
         <a href="/reach/notebooks" target="_blank">All notebooks</a>
@@ -541,9 +544,11 @@
       const nb = box.querySelector('#reach-nb-link');
       if (id) { nb.href = '/reach/notebook/' + encodeURIComponent(id); nb.style.display = ''; } else nb.style.display = 'none';
       list.hidden = !list.hidden;
+      box.querySelector('#reach-export-link').style.display = id && window.__reachExport ? '' : 'none';
       if (!list.hidden) showProject();
     };
     box.querySelector('#reach-proj-link').onclick = (e) => { e.preventDefault(); list.hidden = true; pickProject(); };
+    box.querySelector('#reach-export-link').onclick = (e) => { e.preventDefault(); list.hidden = true; window.__reachExport(); };   // reach-export.js
     document.addEventListener('click', (e) => { if (!box.contains(e.target)) list.hidden = true; });
     box.querySelector('#reach-wrong').onclick = (e) => { e.preventDefault(); list.hidden = true; reportProblem(); };
     box.querySelector('#reach-signout').onclick = async (e) => { e.preventDefault(); await signOut(); };
@@ -553,7 +558,7 @@
   const status = (t) => { const s = document.getElementById('reach-sync-status'); if (s) s.textContent = t; };
 
   const onlyDeep = () => replies.size > 0 && [...replies.keys()].every((c) => deepChats.has(c));
-  const mayReload = () => !replying() || onlyDeep() || confirm('A reply is still being written. Loading the page again ends it. Go on?');
+  const mayReload = () => !replying() || onlyDeep() || confirm('A reply is still being written. It goes on while the page loads again; a step that needs the Reach App or your OK ends it. Go on?');
 
   function notice(text) {
     if (document.getElementById('reach-notice')) return;
@@ -599,11 +604,30 @@
     return c;
   };
   const withManaged = (text) => {
-    try { const c = addApp(JSON.parse(text || '{}')); for (const k in MANAGED) c[k] = MANAGED[k]; return JSON.stringify(c); } catch (e) { return text; }
+    try { const c = keepDevice(addApp(JSON.parse(text || '{}'))); for (const k in MANAGED) c[k] = MANAGED[k]; return JSON.stringify(c); } catch (e) { return text; }
   };
   const withoutManaged = (text) => {
-    try { const c = stripApp(JSON.parse(text || '{}')); for (const k in MANAGED) delete c[k]; return JSON.stringify(c); } catch (e) { return text; }
+    try { const c = dropDevice(stripApp(JSON.parse(text || '{}'))); for (const k in MANAGED) delete c[k]; return JSON.stringify(c); } catch (e) { return text; }
   };
+  // Settings of this device, not of the account: never saved to the account and never taken from it. The chat page turns
+  // "Send on Enter" off on its own when it is first opened as narrow as a phone; synced, that switched it off on the PC too.
+  // A microphone's choices belong to the device it is plugged into.
+  const DEVICE_KEYS = ['sendOnEnter', 'voiceMicrophone', 'voiceAutoGain', 'voiceBoost', 'voiceEchoCancellation', 'voiceNoiseSuppression'];
+  const localConfig = () => { try { const c = JSON.parse(localStorage.getItem('LlamaUi.config') || '{}'); return c && typeof c === 'object' ? c : {}; } catch (e) { return {}; } };
+  const keepDevice = (c) => { const here = localConfig(); for (const k of DEVICE_KEYS) { if (k in here) c[k] = here[k]; else delete c[k]; } return c; };
+  const dropDevice = (c) => { for (const k of DEVICE_KEYS) delete c[k]; return c; };
+  const overridesOut = (text) => { try { const a = JSON.parse(text); return Array.isArray(a) ? JSON.stringify(a.filter((k) => !DEVICE_KEYS.includes(k))) : text; } catch (e) { return text; } };
+  const overridesIn = (a) => {      // the account's list, with this device's own entries for its own settings
+    let here = [];
+    try { here = JSON.parse(localStorage.getItem(CONFIG_KEYS.overrides) || '[]'); } catch (e) {}
+    return [...a.filter((k) => !DEVICE_KEYS.includes(k)), ...(Array.isArray(here) ? here.filter((k) => DEVICE_KEYS.includes(k)) : [])];
+  };
+  // Once per browser: a value that came from another device before this fix is let go, so the page's own default for
+  // this device applies again (before the page reads its settings: this script runs first)
+  if (!localStorage.getItem('reach.deviceKeys')) {
+    try { const raw = localStorage.getItem('LlamaUi.config'); if (raw) localStorage.setItem('LlamaUi.config', JSON.stringify(dropDevice(localConfig()))); } catch (e) {}
+    try { localStorage.setItem('reach.deviceKeys', '1'); } catch (e) {}
+  }
   // outside the app, a left-over entry (a browser profile copied from the app) is removed at once
   if (!window.__REACH_CODE) {
     try {
@@ -724,7 +748,7 @@
   };
 
   // Puts the account's version of a chat on this device. Messages that only this device has are kept as a second chat.
-  async function adopt(id, lm) {
+  async function adopt(id, lm, ahead) {
     const k = state.convs[id];
     if (k && (k.sent || []).includes(lm)) {   // this device's own save, whose answer got lost: send only what is new since
       k.lm = lm; k.base = ''; delete k.sent; saveState();
@@ -732,16 +756,19 @@
     }
     if (replying(id)) return false;           // the page writes the answer under the message ids it knows
     extend();
-    const data = await api('sync/conv?id=' + encodeURIComponent(id));
+    const data = ahead ? await ahead : await api('sync/conv?id=' + encodeURIComponent(id));
+    if (data && data.reachFailed) throw data.reachFailed;
     if (!data || !data.conversation) return false;
     const theirs = new Map((data.messages || []).map((m) => [m.id, m]));
     const part = (a, b) => String(b || '').startsWith(String(a || ''));
-    let late = false;
+    let late = false, files = false;
     await db.transaction('rw', T('conversations'), T('messages'), async () => {
       if ((late = replying(id))) return;      // a reply began while the account's version was on its way
       const local = await T('conversations').get(id), mine = local ? await msgsOf(id) : [];
       const known = state.convs[id];
       const dirty = !known || known.base !== baseSig(local || {}) || known.full !== fullSig(mine);
+      files = dirty && !!window.__reachReplies && window.__reachReplies.merge(mine, data);
+      if (files) { theirs.clear(); for (const m of data.messages) theirs.set(m.id, m); }
       let dropped = [];
       try { dropped = JSON.parse(sessionStorage.getItem('reach.dropped') || '[]'); } catch (e) { /* none */ }
       // what the chat page left of a reply that a deep search's written answer replaced: a tool step, an empty half reply
@@ -756,7 +783,11 @@
       // this device hadn't: the chat page's trace of a call that broke, e.g. with the network gone
       const answered = (m) => { const q = askOf(m, mineById); return !!q && [...theirs.values()].some((t) => t.role === 'assistant' && !mineById.has(t.id) && String(t.content || '').trim() && askOf(t, theirs) === q); };
       const failed = (m) => m.role === 'tool' && /^error\b/i.test(String(m.content || '').trim()) || m.role === 'assistant' && !String(m.content || '').trim();
-      const leftover = (m) => !theirs.has(m.id) && (dropped.includes(id) && (m.role === 'tool' || m.role === 'assistant' && !String(m.content || '').trim()) || failed(m) && answered(m)) || half(m);
+      // the server finished the reply this message belongs to: an answer stands right below the same question that this device doesn't have
+      const finished = (m) => { const q = askOf(m, mineById); return !!q && [...theirs.values()].some((t) => t.role === 'assistant' && t.parent === q && !mineById.has(t.id)); };
+      // only thinking, or nothing yet, of a reply whose answer the account has
+      const begun = (m) => m.role === 'assistant' && !String(m.content || '').trim() && !(m.toolCalls || '').length && (finished(m) || !!String((theirs.get(m.id) || {}).content || '').trim());
+      const leftover = (m) => begun(m) || !theirs.has(m.id) && ((dropped.includes(id) || finished(m)) && (m.role === 'tool' || m.role === 'assistant' && !String(m.content || '').trim()) || failed(m) && answered(m)) || half(m);
       const extra = dirty && mine.some((m) => { const t = theirs.get(m.id); return !leftover(m) && (!t || !part(m.content, t.content) || !part(m.reasoningContent, t.reasoningContent)); });
       if (dropped.includes(id)) sessionStorage.setItem('reach.dropped', JSON.stringify(dropped.filter((x) => x !== id)));
       if (extra) {
@@ -770,6 +801,7 @@
     });
     if (late) return false;
     state.convs[id] = inStep(Math.max(lm || 0, data.stamp || 0), data.conversation, data.messages || []);
+    if (files) state.convs[id].full = '';      // the account gets what was merged with the next save
     return true;
   }
 
@@ -834,14 +866,21 @@
   }
 
   // ---------- pull: account -> this device ----------
+  // The tag of the list of chats this page last went through to the end with nothing left over: the same list again is
+  // not sent (the gateway answers 304), and nothing on this device is read for it. The list of chats with a deep search
+  // at work is in the tagged list too, so after a 304 this page's deepChats is still right.
+  let manTag = null;
   async function pull(initial) {
-    const man = await api('sync/manifest');
-    let changed = false;
+    const man = await api('sync/manifest', manTag && !initial ? { headers: { 'If-None-Match': manTag } } : {});
+    if (man.unchanged) { if (deepChats.has(chatId())) watchDepth(); return; }      // the open chat may be another one now
+    manTag = null;
+    let changed = false, left = false;
     deepChats.clear();
     for (const c of man.deep || []) deepChats.add(c);
     if (deepChats.has(chatId())) watchDepth();
+    const here = new Set(await T('conversations').toCollection().primaryKeys());     // one read, not one per deleted chat
     for (const id of man.deleted) {
-      if (await T('conversations').get(id)) await db.transaction('rw', T('conversations'), T('messages'), async () => {
+      if (here.has(id)) await db.transaction('rw', T('conversations'), T('messages'), async () => {
         const local = await T('conversations').get(id), k = state.convs[id];
         // something here was never saved, or is being written: the chat stays, and push saves it again
         if (!local || replying(id) || !k || k.base !== baseSig(local) || k.full !== fullSig(await msgsOf(id))) return;
@@ -852,11 +891,29 @@
       ours.delete(id);
       delete state.convs[id];
     }
+    // The chats to fetch are asked for up to 4 at a time (a browser has at most 6 requests open to one address: 2 stay free for
+    // a reply being written and the page's own requests). They are put on this device one after the other, as before; a
+    // fetch made ahead is only a look, adopt() decides as it always did.
+    const todo = [], ahead = new Map(), at = new Map();
+    for (const [id, lm] of Object.entries(man.convs)) {
+      const known = state.convs[id];
+      if (!known || known.lm < lm) { at.set(id, todo.length); todo.push(id); }
+    }
+    let next = 0;
+    const fetchAhead = (upto) => {
+      for (; next < todo.length && next < upto; next++) {
+        const id = todo[next];
+        ahead.set(id, api('sync/conv?id=' + encodeURIComponent(id)).catch((e) => ({ reachFailed: e })));
+      }
+    };
     for (const [id, lm] of Object.entries(man.convs)) {
       const known = state.convs[id];
       // known but gone from this device: it was deleted here, and push tells the account (start() forgets `known` after a sign-in)
-      if (known && (known.lm >= lm || !(await T('conversations').get(id)))) continue;
-      if (!(await adopt(id, lm))) continue;
+      if (known && (known.lm >= lm || !(await T('conversations').get(id)))) { ahead.delete(id); continue; }
+      fetchAhead(at.get(id) + 4);
+      const pre = ahead.get(id);
+      ahead.delete(id);
+      if (!(await adopt(id, lm, pre))) { const k = state.convs[id]; if (!k || k.lm < lm) left = true; continue; }     // left: a reply is being written in it
       saveState();
       changed = true;
     }
@@ -873,15 +930,16 @@
           state.hashes[kind] = hash(withoutManaged(blob.data));
         } else {
           let ov = blob.data;
-          try { const a = JSON.parse(ov); if (Array.isArray(a)) ov = JSON.stringify(a.filter((k) => !(k in MANAGED))); } catch (e) { /* keep */ }
+          try { const a = JSON.parse(ov); if (Array.isArray(a)) ov = JSON.stringify(overridesIn(a.filter((k) => !(k in MANAGED)))); } catch (e) { /* keep */ }
           localStorage.setItem(CONFIG_KEYS[kind], ov);
-          state.hashes[kind] = hash(ov);
+          state.hashes[kind] = hash(overridesOut(ov));
         }
         changed = true;
       }
       state.revs[kind] = rev;
     }
     saveState();
+    if (!left) manTag = man.etag || null;
     if (changed) {
       if (initial && !replying() && !sessionStorage.getItem('reach.reloaded')) { sessionStorage.setItem('reach.reloaded', '1'); stopped = true; location.reload(); return; }   // the new page goes on; this one must not start a save
       notice(initial ? 'Your chats were loaded from your account.' : 'Chats were updated on another device.');
@@ -955,7 +1013,7 @@
     for (const kind of ['config', 'overrides']) await attempt(async () => {
       let v = localStorage.getItem(CONFIG_KEYS[kind]);
       if (v == null) return;
-      if (kind === 'config') v = withoutManaged(v);
+      v = kind === 'config' ? withoutManaged(v) : overridesOut(v);
       const h = hash(v);
       if (h !== state.hashes[kind]) {
         const r = await api('sync/blob/' + kind, { method: 'PUT', body: JSON.stringify({ data: v }) });
@@ -980,9 +1038,44 @@
     for (let i = 0; i < 40 && !stopped; i++) { if (await guarded(fn, ...a)) return; await new Promise((r) => setTimeout(r, 250)); }
   }
 
+  // A reply this page read to its end goes to the account from here. The chat page writes the finished reply into its own
+  // store only after the stream has ended, so the save waits until the chat's newest message is an answer whose text is the
+  // same on two looks 0.3 s apart; and it saves at 3 s and at 10 s at the latest (a save that sees no change sends nothing).
+  // Used by deep answers (here) and by replies (reach-replies.js).
+  function saveWritten(chat) {
+    const save = () => inTurn(push, true).catch(() => {});
+    let over = false, seen = null;
+    setTimeout(save, 3000);
+    setTimeout(() => { over = true; save(); }, 10000);
+    (async () => {
+      while (!over) {
+        await wait(300);
+        try {
+          const c = await T('conversations').get(chat), m = c && c.currNode && await T('messages').get(c.currNode);
+          const text = m && m.role === 'assistant' && !(m.toolCalls || '').length ? String(m.content || '').trim() : '';
+          if (text && text === seen) { over = true; save(); return; }
+          seen = text || null;
+        } catch (e) { /* the store isn't open: the timed saves still come */ }
+      }
+    })();
+  }
+
+  // for reach-replies.js
+  window.__reachSync = {
+    saveWritten: (chat) => saveWritten(chat),
+    chatId, chatOf, typedText, messageBox, watch: () => watchDepth(),
+    save: () => inTurn(push, true),
+    take: (id, lm) => inTurn(async () => { if (await adopt(id, lm)) saveState(); }),
+    lm: (id) => (state && state.convs[id] && state.convs[id].lm) || 0,
+    asked: (id) => questions.get(id) || null,
+    stopped: () => Date.now() - stopClicked < 1500,
+    drop: (id) => dropReply(id, 'A reply was finished while you were away. Refresh to see it here.'),
+    reload: () => { stopped = true; location.reload(); },
+  };
+
   async function signOut() {
     if (stopped && live()) return;   // already signing out
-    if (replying() && !onlyDeep() && !confirm('A reply is still being written. Sign out anyway? The part being written now will be lost.')) return;
+    if (replying() && !onlyDeep() && !confirm('A reply is still being written. Sign out anyway? It goes on, and its answer will be in your account; a step that needs the Reach App or your OK ends it.')) return;
     if (db && live()) {
       stopped = true;
       for (let i = 0; busy && i < 300; i++) await new Promise((r) => setTimeout(r, 100));
@@ -1197,19 +1290,21 @@
   // They would end it: the user chooses first, before anything is made. The typed text stays in the box.
   function deepHere() { const id = chatId(); return !!id && deepChats.has(id); }
   function askFirst(e) {
-    if (!deepHere()) return;
+    const R = window.__reachReplies, reply = !deepHere() && R ? R.here(chatId()) : '';      // reach-replies.js: "runs" (without this page), "done" (and not shown yet)
+    if (!deepHere() && !reply) return;
     e.preventDefault(); e.stopImmediatePropagation();
+    if (reply === 'done') { R.show(); return; }
     if (document.getElementById('reach-deep-ask')) return;
     const chat = chatId(), d = document.createElement('div');
     d.id = 'reach-deep-ask'; d.className = 'reach-dlg';
-    d.innerHTML = `<div class="box" role="alertdialog" aria-modal="true" aria-labelledby="reach-deep-ask-t"><h3 id="reach-deep-ask-t">A deep search is still running in this chat</h3>
-      <p>Something new here would end it. Wait for its answer, or stop it now and get what it has confirmed so far. What you typed stays in the box.</p>
-      <div class="row"><button class="stop">Stop and show what was found</button><span></span><button class="ok">Wait</button></div></div>`;
+    d.innerHTML = `<div class="box" role="alertdialog" aria-modal="true" aria-labelledby="reach-deep-ask-t"><h3 id="reach-deep-ask-t">${reply ? 'A reply is still being written' : 'A deep search is still running'} in this chat</h3>
+      <p>Something new here would end it. Wait for its answer, or stop it now and get what ${reply ? 'there is' : 'it has confirmed'} so far. What you typed stays in the box.</p>
+      <div class="row"><button class="stop">${reply ? 'Stop and show what there is' : 'Stop and show what was found'}</button><span></span><button class="ok">Wait</button></div></div>`;
     const end = () => { document.removeEventListener('keydown', onKey, true); d.remove(); };
     const onKey = (k) => { if (k.key === 'Escape') { k.preventDefault(); k.stopPropagation(); end(); } };
     document.addEventListener('keydown', onKey, true);
     d.querySelector('.ok').onclick = end;
-    d.querySelector('.stop').onclick = async () => { deepChats.delete(chat); await depthPost(chat, { stop: true, why: 'user' }).catch(() => {}); end(); };
+    d.querySelector('.stop').onclick = async () => { if (reply) { R.stop(chat); end(); return; } deepChats.delete(chat); await depthPost(chat, { stop: true, why: 'user' }).catch(() => {}); end(); };
     document.body.appendChild(d);
     d.querySelector('.ok').focus();
   }

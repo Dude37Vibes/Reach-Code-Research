@@ -1,8 +1,8 @@
 [
   {
     "name": "map_start",
-    "description": "CS2 map builder: opens Blender on the user's PC linked to Reach, or finds the one already open, and says what is in the map. Use this first. The user watches the building in that window.",
-    "inputSchema": {"type": "object", "properties": {"file": {"type": "string", "description": "Optional .blend file in the project folder to open."}}}
+    "description": "Opens a Counter-Strike 2 map in Blender, linked to Reach; the user watches the building there. Use this first. Without name or file it opens nothing and says what is open or what to ask.",
+    "inputSchema": {"type": "object", "properties": {"name": {"type": "string", "description": "New map: a-z, 0-9, _"}, "addon": {"type": "string", "description": "Its Workshop Tools addon"}, "keep": {"type": "boolean", "description": "With name: the open map becomes it"}, "file": {"type": "string", "description": ".blend to open"}}}
   },
   {
     "name": "map_run",
@@ -40,18 +40,23 @@
     "inputSchema": {"type": "object", "properties": {"areas": {"type": "array", "items": {"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}, "kind": {"type": "string", "enum": ["t_spawn", "ct_spawn", "site_a", "site_b", "mid", "room", "corridor", "outside"]}, "at": {"type": "array", "items": {"type": "number"}, "description": "[x, y] of its middle"}, "size": {"type": "array", "items": {"type": "number"}}, "floor": {"type": "number", "description": "Its height, default 0"}, "height": {"type": "number", "description": "Default 192"}, "rename": {"type": "string"}}}}, "connections": {"type": "array", "items": {"type": "object", "required": ["from", "to"], "properties": {"from": {"type": "string"}, "to": {"type": "string"}, "kind": {"type": "string", "enum": ["door", "open", "stairs", "ramp", "window", "drop", "none"], "description": "drop: one way down; none: takes it away"}, "width": {"type": "number"}, "at": {"type": "array", "items": {"type": "number"}, "description": "[x, y], if not the middle of the shared edge"}, "name": {"type": "string", "description": "For a second one between the same two"}}}}, "remove": {"type": "array", "items": {"type": "string"}, "description": "Names of areas"}, "start_over": {"type": "boolean"}, "agreed": {"type": "boolean", "description": "Alone, only after the user's yes: outlines in Blender"}, "compare": {"type": "boolean", "description": "Plan against what is built"}}}
   },
   {
+    "name": "map_versions",
+    "description": "Named versions of the map, kept as files in the project folder. save: keeps the map in Blender now as name. list. compare: version name with other (another version; empty: the map now): a picture from above, added green, removed red, changed orange, and a list in words. back: makes the map version name again, after keeping the present map as a version. Go back only when the user asks.",
+    "inputSchema": {"type": "object", "required": ["action"], "properties": {"action": {"type": "string", "enum": ["save", "list", "compare", "back"]}, "name": {"type": "string", "description": "save: a new name; else a version's name or number"}, "other": {"type": "string"}}}
+  },
+  {
     "name": "map_export",
     "description": "Writes the map in Blender as a CS2 map file into one of the user's Workshop Tools addons, and saves the Blender file in the project folder. Adds a sun and sky. An older map file with that name is backed up first. Only when the user says the map is ready.",
-    "inputSchema": {"type": "object", "required": ["addon", "map"], "properties": {"addon": {"type": "string", "description": "The addon's folder name. The user makes the addon in the Workshop Tools first; leave it empty to list them."}, "map": {"type": "string", "description": "Map name: small letters, numbers and _ only."}}}
+    "inputSchema": {"type": "object", "properties": {"addon": {"type": "string", "description": "The addon's folder name. The user makes the addon in the Workshop Tools first. Empty: the map's own, or a list."}, "map": {"type": "string", "description": "Map name: small letters, numbers and _ only. Empty: the map's own."}}}
   },
   {
     "name": "map_compile",
     "description": "Compiles an exported map with the CS2 Workshop Tools, so it can be played with 'map <name>' in the CS2 console. Takes from seconds to many minutes. lighting false skips the light bake: fast, for checking shapes only. The bake needs a graphics card with ray tracing; without one Reach compiles the map without it and sends it to the Reach Server, where the user starts the bake; call this again to see how far that is.",
-    "inputSchema": {"type": "object", "required": ["addon", "map"], "properties": {"addon": {"type": "string"}, "map": {"type": "string"}, "lighting": {"type": "boolean"}, "cancel_bake": {"type": "boolean", "description": "true: no compile, only cancels or forgets this map's bake on the Reach Server."}}}
+    "inputSchema": {"type": "object", "properties": {"addon": {"type": "string"}, "map": {"type": "string"}, "lighting": {"type": "boolean"}, "cancel_bake": {"type": "boolean", "description": "true: no compile, only cancels or forgets this map's bake on the Reach Server."}}}
   },
   {
     "name": "map_play",
     "description": "Lets the user walk in the map: exports it from Blender, compiles it without baked lighting (quick) and opens Counter-Strike 2 with it, all after one approval. Use it instead of map_export and map_compile when the user wants to try the map. lighting true bakes the light too, which can take many minutes.",
-    "inputSchema": {"type": "object", "required": ["addon", "map"], "properties": {"addon": {"type": "string", "description": "As in map_export."}, "map": {"type": "string"}, "lighting": {"type": "boolean"}}}
+    "inputSchema": {"type": "object", "properties": {"addon": {"type": "string", "description": "As in map_export."}, "map": {"type": "string"}, "lighting": {"type": "boolean"}}}
   }
 ]

@@ -78,7 +78,8 @@ namespace ReachCode
         // ---------------------------------------------------------------- the tool
         public static ToolResult Call(Dictionary<string, object> a, string project, Func<bool> stopped)
         {
-            var file = Path.Combine(project, FileName);
+            string file;
+            var from = MapProject.PlanFiles(project, stopped, out file);      // per map: a project has a plan of its own
             bool fresh = Json.Bool(a, "start_over", false), agree = Json.Bool(a, "agreed", false), compare = Json.Bool(a, "compare", false);
             bool changes = fresh || Items(a, "areas").Count + Items(a, "connections").Count + Items(a, "remove").Count > 0;
             var say = new List<string>();
@@ -86,8 +87,8 @@ namespace ReachCode
             if (!fresh)
             {
                 string broken;
-                p = Load(file, out broken);
-                if (broken != null) return ToolResult.Err(FileName + " in the project folder can't be used as a plan: " + broken + " Nothing was changed. It can be put right by hand; start_over true keeps a copy of it and begins a new plan.");
+                p = Load(from, out broken);
+                if (broken != null) return ToolResult.Err(Path.GetFileName(from) + " in the project folder can't be used as a plan: " + broken + " Nothing was changed. It can be put right by hand; start_over true keeps a copy of it and begins a new plan.");
                 if (p == null && !changes)
                 {
                     p = FromBlender(stopped);
@@ -137,7 +138,7 @@ namespace ReachCode
                 say.Add(Compared(built));
             }
             var ways = Routes(p);
-            say.Add("Plan: " + p.Areas.Count + " area(s), " + p.Links.Count + " connection(s), " + (p.Agreed ? "agreed by the user" : "not agreed yet") + "; kept in " + FileName + ".");
+            say.Add("Plan: " + p.Areas.Count + " area(s), " + p.Links.Count + " connection(s), " + (p.Agreed ? "agreed by the user" : "not agreed yet") + "; kept in " + Path.GetFileName(file) + ".");
             if (ways.Count > 0) say.Add("Routes, straight from middle to middle, running with the knife out: " + string.Join("; ", ways.Select(w => w.Key + " " + Long(w.Value))) + ".");
             var look = Remarks(p);
             if (look.Count > 0) say.Add("Remarks:\n- " + string.Join("\n- ", look.Take(14)) + (look.Count > 14 ? "\n- and " + (look.Count - 14) + " more" : ""));
@@ -153,7 +154,8 @@ namespace ReachCode
             try
             {
                 string broken;
-                var p = Load(Path.Combine(project, FileName), out broken);
+                string mine;
+                var p = Load(MapProject.PlanFiles(project, stopped, out mine), out broken);
                 if (p == null)
                 {
                     if (broken == null && FromBlender(stopped) != null) r.Text += "\nThis Blender file holds a plan of the map. map_plan without arguments shows it.";

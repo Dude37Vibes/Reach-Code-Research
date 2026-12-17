@@ -456,7 +456,7 @@ namespace ReachCode
                 d = new Decision(Verdict.Ask, "This command could delete, overwrite, send or change something important, so it always asks.");
             if (tool == "map_run" && chat.Mode == "acceptEdits" && d.V == Verdict.Ask && d.Reason == null && MapBuilder.OnlySteps(Json.Str(args, "code", "")))
                 d = new Decision(Verdict.Allow, null);   // only the add-on's building functions: shown live and undone with Ctrl+Z
-            if (chat.Mode == "plan" && d.V == Verdict.Ask && (tool == "run_command" || Permissions.MapTools.Contains(tool) || MapAssets.Downloads(tool, args) || Permissions.EditTools.Contains(tool)))
+            if (chat.Mode == "plan" && d.V == Verdict.Ask && (tool == "run_command" || Permissions.MapTools.Contains(tool) || MapAssets.Downloads(tool, args) || MapVersions.GoesBack(tool, args) || Permissions.EditTools.Contains(tool)))
                 d = new Decision(Verdict.Deny, "Plan mode is on: only reading and read-only commands. Present your plan to the user; they switch the mode to Ask or Accept edits when they agree.");
             if (d.V == Verdict.Ask && settings.ProjectAllow.Count + settings.ProjectDirectories.Count > 0 && settings.Broken == null && ProjectRules(chat, settings, project, stopped))
             {
@@ -472,6 +472,7 @@ namespace ReachCode
             if (stopped()) return ToolResult.Err(StoppedText);
             if (d.V == Verdict.Deny) return ToolResult.Err(d.Reason ?? "Not allowed.");
             if (tool == "map_play") { var cant = MapPlay.Before(args); if (cant != null) return cant; }   // no card for what can't work
+            { var cant = MapProject.Before(tool, args); if (cant != null) return cant; }                   // the card shows the addon and map used
             if (d.V == Verdict.Ask)
             {
                 var answer = Ask(chat, tool, args, project, d.Reason, stopped);
@@ -505,7 +506,7 @@ namespace ReachCode
                 case "task": r = RunTask(chat, args, project, stopped); break;
                 case "code_definition": case "code_references": case "code_problems":
                     r = CodeNav.Call(tool, args, project, stopped); break;
-                case "map_start": case "map_run": case "map_view": case "map_selected": case "map_check": case "map_find": case "map_plan": case "map_export": case "map_compile": case "map_play":
+                case "map_start": case "map_run": case "map_view": case "map_selected": case "map_check": case "map_find": case "map_plan": case "map_export": case "map_compile": case "map_play": case MapVersions.Tool:
                     r = MapBuilder.Call(tool, args, project, stopped); break;
                 case MapAssets.Tool: r = AssetTool(chat, args, project, stopped); break;
                 default: return ToolResult.Err("Unknown tool: " + tool);
@@ -559,6 +560,8 @@ namespace ReachCode
                 p.Show = MapAssets.Card(chat.Assets, args, project, reason, stopped);
             else if (tool == "map_play")
                 p.Show = MapPlay.Card(args, reason);
+            else if (MapVersions.GoesBack(tool, args))
+                p.Show = MapVersions.Card(args, project, reason);
             else if (tool == "write_file")
             {
                 string old = "";

@@ -292,7 +292,7 @@ STEPS = {f.__name__: f for f in (material, box, wall, room, spawn, spawns, light
 
 
 # ---------------------------------------------------------------- the other parts, each a file beside this one
-MODULES = ("pieces", "change", "playcheck", "props", "assets", "plan")
+MODULES = ("pieces", "change", "playcheck", "props", "assets", "plan", "versions", "project")   # project last: it saves after the others' requests
 EXTRA = {"warn": [], "begin": [], "status": [], "wrap": []}   # what they add: faults, before a step, to every answer, around a function
 BROKEN = {}
 

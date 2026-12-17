@@ -17,7 +17,7 @@ namespace ReachCode
     public static class MapBuilder
     {
         public const string Id = "map-builder";
-        public static readonly string[] ToolNames = { "map_start", "map_run", "map_view", "map_selected", "map_check", MapProps.Tool, MapAssets.Tool, "map_plan", "map_export", "map_compile", "map_play" };
+        public static readonly string[] ToolNames = { "map_start", "map_run", "map_view", "map_selected", "map_check", MapProps.Tool, MapAssets.Tool, "map_plan", "map_export", "map_compile", "map_play", MapVersions.Tool };
         static string LinkFile { get { return Path.Combine(Paths.Local, "blender-link.json"); } }
 
         public static ToolResult Call(string tool, Dictionary<string, object> a, string project, Func<bool> stopped)
@@ -25,7 +25,7 @@ namespace ReachCode
             if (!Addons.Active(Id) || !Addons.Installed(Id)) return ToolResult.Err("The CS2 map builder isn't installed. The user can install it with the Reach App button at the top of the chat.");
             switch (tool)
             {
-                case "map_start": return MapPlan.AfterStart(Start(a, project, stopped), project, stopped);
+                case "map_start": return MapPlan.AfterStart(MapProject.Start(a, project, stopped), project, stopped);
                 case "map_plan": return MapPlan.Call(a, project, stopped);
                 case "map_run":
                     {
@@ -50,6 +50,7 @@ namespace ReachCode
                 case "map_export": return Export(a, project, stopped);
                 case "map_compile": return MapLight.Alone(stopped, () => Compile(a, project, stopped));
                 case "map_play": return MapLight.Alone(stopped, () => MapPlay.Play(a, project, stopped));
+                case MapVersions.Tool: return MapVersions.Call(a, project, stopped);
             }
             return ToolResult.Err("Unknown tool: " + tool);
         }
@@ -61,7 +62,7 @@ namespace ReachCode
         }
 
         // ---------------------------------------------------------------- Blender
-        static string Describe(Dictionary<string, object> r)
+        internal static string Describe(Dictionary<string, object> r)
         {
             var ents = Json.Sub(r, "entities");
             return "Map in Blender now: " + Json.Int(r, "blocks", 0) + " block(s)" +
@@ -120,7 +121,7 @@ namespace ReachCode
             }
         }
 
-        static ToolResult Start(Dictionary<string, object> a, string project, Func<bool> stopped)
+        internal static ToolResult Start(Dictionary<string, object> a, string project, Func<bool> stopped)
         {
             if (Link() != null)
                 try { return ToolResult.Ok("Blender is already open and linked.\n" + Describe(Ask("status", Json.D(), 15, stopped))); }
@@ -163,6 +164,7 @@ namespace ReachCode
         internal static ToolResult Target(Dictionary<string, object> a, out string cs2, out string addon, out string map)
         {
             addon = null;
+            MapProject.Fill(a);                                            // an empty addon or map: the open project's
             map = Json.Str(a, "map", "").Trim();
             cs2 = null;
             var missing = Addons.Missing(Id, "cs2", "cs2-tools");
@@ -186,7 +188,7 @@ namespace ReachCode
             var temp = Path.Combine(Paths.Dir(Path.Combine(Paths.Local, "maps")), map + ".new");
             try
             {
-                var blend = Path.Combine(project, map + ".blend");
+                var blend = MapProject.BlendFor(project, map, stopped);
                 string blendBackup = null;
                 if (File.Exists(blend))
                 {
@@ -205,6 +207,7 @@ namespace ReachCode
                 File.Copy(temp, dest, true);
                 var items = MapAssets.Export(project, Path.Combine(cs2, @"content\csgo_addons", addon), map, (op, args, seconds) => Ask(op, args, seconds, stopped));
                 var warn = Json.Arr(r, "warnings").Select(Convert.ToString).ToList();
+                MapProject.Remember(addon, map, stopped);
                 return ToolResult.Ok("Wrote " + dest + " (" + Json.Int(r, "blocks", 0) + " blocks, " + Json.Int(r, "entities", 0) + " entities)." +
                     (backup != null ? "\nThe map file that was there is kept as " + backup : "") + "\nBlender file: " + Json.Str(r, "blend") + (blendBackup != null ? "\nThe Blender file that was there is kept as " + blendBackup : "") +
                     (warn.Count > 0 ? "\nLook at these: " + string.Join("; ", warn) + "." : "") + items + "\nNext: map_compile. Hammer can also open the file.");

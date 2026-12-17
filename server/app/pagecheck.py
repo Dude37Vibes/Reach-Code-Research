@@ -7,7 +7,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGE_CHECK = {"ok": None, "missing": [], "checked": 0.0}
-ADDONS = ("reach.js", "reach-code.js")
+ADDONS = ("reach.js", "reach-code.js", "reach-replies.js")
 
 
 def page_hooks():

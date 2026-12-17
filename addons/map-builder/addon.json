@@ -6,7 +6,7 @@
   "needs": "Blender 4.5 LTS, Counter-Strike 2 and its Workshop Tools, on the PC with the Reach App. All are free; you install them yourself from Steam, and Reach shows what is still missing.",
   "offer": {
     "first": ["map_start"],
-    "note": "The other map tools (plan, building, textures, props, checks, export, play) come once this one has been used.",
+    "note": "The other map tools (plan, building, textures, props, checks, versions, export, play) come once this one has been used.",
     "words": ["cs2", "cs 2", "csgo", "cs:go", "counter-strike", "counter strike", "blender", "hammer", "vmap", "workshop tools", "map builder", "bomb site", "bombsite", "buy zone", "level design",
               "make a map", "build a map", "plan a map", "create a map", "small map", "cs map", "play the map", "compile the map"]
   },

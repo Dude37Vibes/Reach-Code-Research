@@ -472,6 +472,10 @@ JOBS_TOOLS = [
       "hours": {"type": "number", "description": "How long it may run, 0.5 to 12 hours (default 8)"}}, ["instructions"]),
     ("status", "Show the background research jobs: running or finished, time used, searches run, and the latest progress.", {}, []),
     ("stop", "Stop this chat's running background research job.", {}, []),
+    ("watch", "Watch a web page or topic on a schedule; the user gets a notice only when something that matters changes.",
+     {"what": {"type": "string", "description": "Page address or topic"},
+      "matters": {"type": "string", "description": "What counts as a change (optional)"},
+      "every": {"type": "string", "enum": ["6h", "daily", "weekdays", "weekly"]}}, ["what"]),
 ]
 
 
@@ -500,6 +504,9 @@ def near(query, texts):
 def jobs_call(name, args):
     raw_ctx = args.get("_ctx") or {}
     user, chat, path = ctx_of(args)
+    if name == "watch":
+        import watch
+        return watch.add_from_chat(user, args)
     payload = {"ctx": raw_ctx if isinstance(raw_ctx, dict) else {}, "user": user, "chat": chat}
     if name == "start":
         payload.update(instructions=args["instructions"], hours=args.get("hours") or 8)
@@ -917,7 +924,7 @@ TOOLS_TOOLS = [
     ("search", "Bring in more tools. To save room, only the most-used tools are loaded at first; many more exist: "
                "browser control (open pages that need JavaScript, click, type, screenshots, reverse image search), "
                "Internet Archive (catalog, full text inside scanned books and magazines, items), Reddit (search, threads), "
-               "long research runs and reports, background research jobs (start, status, stop), notebook extras "
+               "long research runs and reports, background research jobs (start, status, stop), watching a page or topic for changes, notebook extras "
                "(update, remove, search all notebooks, list, continue from an earlier notebook), live page read and list, "
                "memory update and delete, reading earlier chats, search engine lists and settings. "
                "Describe what you need (or give exact tool names); the matching tools become available for the rest of "

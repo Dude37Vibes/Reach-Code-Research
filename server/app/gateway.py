@@ -4,7 +4,7 @@ Listens on port 8080 for the home network and passes everything else on to the
 model server, which now listens only on this PC (127.0.0.1:8081).
 Standard library only.
 """
-import base64, hashlib, hmac, html, http.client, http.server, json, os, re, secrets, socketserver
+import base64, gzip, hashlib, hmac, html, http.client, http.server, json, os, re, secrets, socketserver
 import select, socket, sqlite3, sys, threading, time, traceback, urllib.parse, uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -16,6 +16,8 @@ import reach_backup  # noqa: E402  (nightly backup)
 import report
 import afterpage
 import reachdata  # noqa: E402
+import watch  # noqa: E402  (scheduled tasks that watch a page or a topic)
+import replies  # noqa: E402  (a reply goes on when its page goes or opens another chat)
 import citecheck  # noqa: E402  (which of an answer's sources were really read)
 import pace  # noqa: E402
 import pagecheck  # noqa: E402  (the chat page self-test)
@@ -26,6 +28,9 @@ import deepwork  # noqa: E402  (what a deep search does)
 import leakguard  # noqa: E402  (asks before private text goes out)
 import meaning  # noqa: E402
 import chatcontext  # noqa: E402  (coding instructions, and which reasoning goes back to the model)
+import speed  # noqa: E402  (answers that the page already has)
+import export  # noqa: E402  (an answer or a chat as Word or PDF)
+import help as helppage  # noqa: E402  (What can Reach do?)
 
 LISTEN = ("0.0.0.0", int(os.environ.get("REACH_GATEWAY_PORT", "8080")))     # test copies use other ports
 UPSTREAM = ("127.0.0.1", int(os.environ.get("REACH_UPSTREAM_PORT", "8081")))
@@ -206,10 +211,7 @@ def is_web_tool(name):
 
 def turn_has_web(msgs):
     """True if any tool call after the last user message used a web tool."""
-    last_user = max((i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "user"), default=-1)
-    for m in msgs[last_user + 1:]:
-        if not isinstance(m, dict):
-            continue
+    for m in _this_reply(msgs):
         for tc in m.get("tool_calls") or []:
             if is_web_tool(((tc or {}).get("function") or {}).get("name")):
                 return True
@@ -290,7 +292,7 @@ def page(title, body, user=None, auth=False):
         nav = (f'<nav><a href="/">Chat</a><a href="/reach/projects">Projects</a><a href="/reach/pages">Live pages</a>'
                f'<a href="/reach/notebooks">Notebooks</a><a href="/reach/jobs">Research jobs</a>'
                f'<a href="/reach/schedules">Scheduled</a>'
-               f'<a href="/reach/code">Reach App</a><a href="/reach/account">Account</a>'
+               f'<a href="/reach/code">Reach App</a><a href="/reach/account">Account</a><a href="/reach/help">Help</a>'
                f'<a href="/?reach-signout=1">Sign out ({html.escape(user)})</a></nav>')
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(title)} · Reach</title>{ICON_LINKS}<link rel="stylesheet" href="/reach/static/pages.css"></head>
@@ -380,10 +382,11 @@ def model_ok():
 CODE_TOOLS_FROM_SERVER = ("sources_", "assets_", "web_", "page_", "pdf_", "archive_", "reddit_", "browser_", "fetch", "search", "tools_", "skills_")
 
 # ============================ tool search ============================
-# The ~50 server tools take ~9,000 tokens of every request. The model gets a core set plus tools_search, which
-# loads the rest on demand: the tool result ends with "LOADED: a, b", and every later request of that chat
-# includes those tools (and any tool already called). The Reach App's own local tools are always sent; those of its
-# add-ons come when a chat needs them (pick_addon_tools).
+# The ~50 server tools take ~9,000 tokens of every request. The Reach App and scheduled tasks get a core set plus
+# tools_search, which loads the rest on demand: the tool result ends with "LOADED: a, b", and every later request of that
+# chat includes those tools (and any tool already called). Chats in the chat page get the whole list minus
+# HIDDEN_CHAT_TOOLS. The Reach App's own local tools are always sent; those of its add-ons come when a chat needs them
+# (pick_addon_tools).
 CORE_TOOLS = {
     "chat": {"web_search", "web_quick_research", "page_fetch", "pdf_read", "image_view", "notebook_read", "notebook_add",
              "notebook_check_searched", "files_save", "files_read", "files_list", "code_run", "pages_save", "memory_add",
@@ -956,6 +959,8 @@ def run_scheduled_chat(user, task, cid):
 
 
 def run_scheduled(user, task):
+    if task.get("kind") == "watch":
+        return watch.run(user, task, run_tool, upstream_json, new_chat)
     title = f"⏰ {task['name']} ({time.strftime('%d %b %H:%M')})"
     cid, ans = new_chat(user, title, task["prompt"], "⏳ Running now…")
     leakguard.typed(user, cid, task["prompt"])
@@ -1171,7 +1176,7 @@ class UpstreamCloser:
                 stop = False
             if stop:
                 self.fired = True
-                log(f"closed a model request: {self.why}")
+                log(f"closed a request to the model server: {self.why}")
                 try:
                     if sock:
                         sock.shutdown(socket.SHUT_RDWR)
@@ -1222,7 +1227,7 @@ def upstream_json(method, path, body=None, timeout=600, headers=None, use=None, 
     h = {"Content-Type": "application/json", "Origin": UPSTREAM_ORIGIN}
     h.update(headers or {})
     h.update(model_auth())
-    closer = UpstreamCloser(conn, stop, f"{use or path} was stopped") if stop and path in MODEL_PATHS else None
+    closer = UpstreamCloser(conn, stop, f"{use or path} was stopped") if stop else None     # a tool call too: Stop and time limits reach it
     try:
         if use and path in MODEL_PATHS:
             with ModelUse(use, active=True):
@@ -1427,6 +1432,7 @@ def save_user_message(user, chat, msgs):
 
 
 def _this_reply(msgs):
+    """The messages after the last user message (this reply's calls and results)."""
     last_user = max((i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "user"), default=-1)
     return [m for m in msgs[last_user + 1:] if isinstance(m, dict)]
 
@@ -1529,10 +1535,9 @@ def answer_marks(user, chat, msgs, answer, calls_now, opened_too=()):
         marks.append({"kind": "planted", "text": "Content fetched for this answer contained instructions addressed to the "
                                                  "assistant; they were not followed. Found in: " + ", ".join(planted[:3])})
     if SAVE_CLAIM.search(answer):
-        last_user = max((i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "user"), default=-1)
         names = set(calls_now)
-        for m in msgs[last_user + 1:]:
-            for c in (m.get("tool_calls") or []) if isinstance(m, dict) else []:
+        for m in _this_reply(msgs):
+            for c in m.get("tool_calls") or []:
                 names.add(((c or {}).get("function") or {}).get("name"))
         if not names & SAVE_TOOLS:
             marks.append({"kind": "save", "text": "Not actually saved: this answer says something was saved or remembered, "
@@ -1638,8 +1643,10 @@ def run_tool(user, chat, name, params, background=True, gone=None):
         if part and part.known:
             res = {"plain_text_response": part.text()}
         else:
-            res = upstream_json("POST", "/tools", {"tool": name, "params": part.whole(params) if part else params}, timeout=14400)
+            res = upstream_json("POST", "/tools", {"tool": name, "params": part.whole(params) if part else params}, timeout=14400, stop=gone)
             res = json.loads(visited(name, params, part, json.dumps(res).encode()))
+    except JobStopped:          # given up while it ran: closed at once, and nothing of it is logged or kept
+        return "Error: this was stopped."
     except Exception as e:  # noqa: BLE001
         return f"Error: {e}"
     if gone and gone():         # given up meanwhile: nothing of it is kept, the chat and its notebook may be deleted by now
@@ -1743,6 +1750,7 @@ ACCOUNT_LOCK_SECONDS = 15 * 60
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "Reach"
+    _reply = _call = _relay = None      # replies.py: set by replies.proxy only; the research tool's key route calls proxy directly
 
     def log_message(self, fmt, *args):  # quiet: only errors are printed
         pass
@@ -1792,11 +1800,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # ---------- helpers ----------
     def session_user(self):
-        cookie = self.headers.get("Cookie", "")
-        m = re.search(COOKIE + r"=([A-Za-z0-9_-]+)", cookie)
-        if not m:
+        token = self.session_token()
+        if not token:
             return None
-        row = store.q("select user, expires from sessions where token=?", (m.group(1),), one=True)
+        row = store.q("select user, expires from sessions where token=?", (token,), one=True)
         if not row or row[1] < time.time():
             return None
         return row[0]
@@ -1922,8 +1929,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if self.command == "GET" and ("text/html" in accept or path in ("/", "/index.html")):
                 return self.redirect("/reach/login")
             return self.send_json({"error": "Please sign in again."}, 401)
-        # Chats, tool calls, uploads and forms are use; the open page's own polling (GET) is not.
-        if self.command in ("POST", "PUT", "DELETE") and (path in MODEL_PATHS or path == "/tools" or path.startswith("/reach/")):
+        # Chats, tool calls, uploads and forms are use; the open page's own polling (GET, and the replies' look) is not.
+        poll = path == "/reach/api/reply" and self.headers.get("X-Reach-Poll") == "1"
+        if not poll and self.command in ("POST", "PUT", "DELETE") and (path in MODEL_PATHS or path == "/tools" or path.startswith("/reach/")):
             ACTIVITY[0] = time.time()
             me = object()
             WORKING.add(me)
@@ -1953,11 +1961,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.pages_route(user, path[len("/reach/pages"):].strip("/"), query)
         if path == "/reach/schedules":
             return self.schedules_page(user, query)
+        if path == "/reach/help":
+            row = store.q("select admin from users where name=?", (user,), one=True)
+            return self.send_html(page("What Reach can do", helppage.body(user, bool(row and row[0]), SERVER_TOOLS["names"]), user))
         if path == "/reach/projects" or path.startswith("/reach/projects/"):
             return self.projects_route(user, path[len("/reach/projects"):].strip("/"), query)
         if path.startswith("/reach/"):
             return self.send_html(page("Not found", "<p>No such page.</p>", user), 404)
-        return self.proxy(user)
+        return replies.proxy(self, user)
 
     # ---------- static ----------
     def static(self, name):
@@ -1984,36 +1995,38 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.redirect("/reach/login")
         fields = [("name", "Your user name", "text", "username"), ("pw", "Password (at least 8 characters)", "password", "new-password"),
                   ("pw2", "Password again", "password", "new-password")]
+
+        def show(message):
+            return self.send_html(form_page("Create your account", "/reach/setup", fields, "Create account", message))
         if self.command == "POST":
             f = self.form()
             name, pw = f.get("name", "").strip(), f.get("pw", "")
             if not valid_name(name):
-                return self.send_html(form_page("Create your account", "/reach/setup", fields, "Create account", NAME_RULE))
+                return show(NAME_RULE)
             if len(pw) < 8 or pw != f.get("pw2"):
-                return self.send_html(form_page("Create your account", "/reach/setup", fields, "Create account",
-                                                "The passwords must match and be at least 8 characters."))
+                return show("The passwords must match and be at least 8 characters.")
             store.q("insert into users values(?,?,?,?)", (name, hash_pw(pw), 1, nbcore.now()))
             return self.redirect("/", {"Set-Cookie": self.new_session(name)})
-        return self.send_html(form_page("Create your account", "/reach/setup", fields, "Create account",
-                                        "This is the first account, so it can add more accounts later."))
+        return show("This is the first account, so it can add more accounts later.")
 
     def login(self):
         if user_count() == 0:
             return self.redirect("/reach/setup")
         fields = [("name", "User name", "text", "username"), ("pw", "Password", "password", "current-password")]
+
+        def show(message="", status=200):
+            return self.send_html(form_page("Sign in to Reach", "/reach/login", fields, "Sign in", message), status)
         if self.command == "POST":
             ip = self.client_address[0]
             fails = FAILS.get(ip, [0, 0])
             if fails[0] >= 5 and time.time() - fails[1] < 60:
-                return self.send_html(form_page("Sign in to Reach", "/reach/login", fields, "Sign in",
-                                                "Too many wrong tries. Wait a minute and try again."), 429)
+                return show("Too many wrong tries. Wait a minute and try again.", 429)
             f = self.form()
             name_key = f.get("name", "").strip().lower()
             lock = ACCOUNT_FAILS.get(name_key, [0, 0.0])
             if lock[0] >= ACCOUNT_LOCK_TRIES and time.time() - lock[1] < ACCOUNT_LOCK_SECONDS:
                 # same answer whether or not the account exists
-                return self.send_html(form_page("Sign in to Reach", "/reach/login", fields, "Sign in",
-                                                "Too many wrong passwords for this user name. Try again in 15 minutes."), 429)
+                return show("Too many wrong passwords for this user name. Try again in 15 minutes.", 429)
             row = store.q("select name, pw from users where name=?", (f.get("name", "").strip(),), one=True)
             if row and check_pw(f.get("pw", ""), row[1]):
                 FAILS.pop(ip, None)
@@ -2026,13 +2039,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if lock[0] + 1 >= ACCOUNT_LOCK_TRIES:
                 log("sign-in locked for 15 minutes after", ACCOUNT_LOCK_TRIES, "wrong passwords:", name_key[:32])
             time.sleep(1)
-            return self.send_html(form_page("Sign in to Reach", "/reach/login", fields, "Sign in", "Wrong user name or password."), 401)
-        return self.send_html(form_page("Sign in to Reach", "/reach/login", fields, "Sign in"))
+            return show("Wrong user name or password.", 401)
+        return show()
 
     def logout(self):
-        m = re.search(COOKIE + r"=([A-Za-z0-9_-]+)", self.headers.get("Cookie", ""))
-        if m:
-            store.q("delete from sessions where token=?", (m.group(1),))
+        token = self.session_token()
+        if token:
+            store.q("delete from sessions where token=?", (token,))
         return self.redirect("/reach/login", {"Set-Cookie": f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"})
 
     def account_memory(self, user):
@@ -2552,6 +2565,8 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         page_user = self.headers.get("X-Reach-User")      # a chat page that was open while someone else signed in
         if page_user and urllib.parse.unquote(page_user) != user:
             return self.send_json({"error": "signed in as another account"}, 401)
+        if sub == "reply":
+            return replies.api(self, user)
         if sub == "selftest":
             return self.send_json(pagecheck.PAGE_CHECK)
         if sub == "rank" and self.command == "POST":   # the Reach App's project search
@@ -2594,6 +2609,8 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             return self.problem_report(user, sub.endswith("/save"))
         if sub == "me":
             return self.send_json({"user": user})
+        if sub == "export":
+            return export.handle(self, user)
         if sub == "convert" and self.command == "POST":
             return self.convert_upload(user, query)
         if sub == "notebook/import" and self.command == "POST":
@@ -2621,7 +2638,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             convs = {cid: lm for cid, lm in store.q("select id, last_modified from convs where user=?", (user,))}
             revs = {k: r for k, r in store.q("select kind, rev from blobs where user=?", (user,))}
             deleted = [d for (d,) in store.q("select id from deleted where user=?", (user,))]
-            return self.send_json({"convs": convs, "revs": revs, "deleted": deleted, "deep": sorted(deepwork.at_work(user))})
+            return speed.send_json_tagged(self, {"convs": convs, "revs": revs, "deleted": deleted, "deep": sorted(deepwork.at_work(user))})
         if sub == "sync/conv":
             cid = (query.get("id") or [""])[0]
             if self.command == "GET":
@@ -2680,7 +2697,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         if sub == "memory/pending":
             return self.send_json({"pending": reachdata.mem_pending(user)})
         if sub == "marks":   # the marks on a chat's answers (newest 10, from the last hour)
-            chat = (urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("chat") or [""])[0]
+            chat = (query.get("chat") or [""])[0]
             if not re.fullmatch(r"[A-Za-z0-9-]{8,80}", chat):
                 return self.send_json({"marks": []})
             meta = nbcore.read_json(os.path.join(nbcore.nb_dir(user, chat), "meta.json"), {})
@@ -2705,7 +2722,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 if mine:
                     s["using"] = f"a deep search in “{getattr(mine[0], 'label', 'a chat')}”"
                     s["deep_chat"] = mine[0].chat
-            return self.send_json(s)
+            return self.send_json(replies.busy(user, s))
         if sub.startswith("code/"):
             return self.code_api(user, sub[len("code/"):], query)
         if sub == "bakes" or sub.startswith("bakes/"):
@@ -2827,7 +2844,9 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             f = self.form()
             act = f.get("action")
             try:
-                if act == "save":
+                if str(act).startswith("watch_"):
+                    msg = watch.handle(user, f)
+                elif act == "save":
                     t = reachdata.sched_save(user, {
                         "id": f.get("id") or None, "name": f.get("name"), "prompt": f.get("prompt"), "kind": f.get("kind"),
                         "repeat": f.get("repeat"), "time": f.get("time"), "day": f.get("day"), "date": f.get("date"),
@@ -2849,10 +2868,14 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                             finally:
                                 SCHED_RUNNING.pop((user, task["id"]), None)
                         threading.Thread(target=work, daemon=True).start()
-                        msg = f"\"{t['name']}\" is running now. Its result appears as a new chat."
+                        msg = f"\"{t['name']}\" is running now. " + ("You get a notice if something new turned up." if t["kind"] == "watch" else "Its result appears as a new chat.")
             except (ValueError, TypeError) as e:
                 msg = str(e)
-        items = reachdata.sched_list(user)
+        noted = watch.noted_page(user, (query.get("watch") or [""])[0]) if query.get("watch") else None
+        if noted:
+            return self.send_html(page(*noted, user))
+        everything = reachdata.sched_list(user)
+        items = [x for x in everything if x.get("kind") != "watch"]
         edit = (query.get("edit") or [""])[0]
         cur = next((x for x in items if x["id"] == edit), None)
 
@@ -2907,6 +2930,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                  f'<label>Hours (for a research job)<input name="hours" type="number" min="0.25" max="12" step="0.25" value="{c.get("hours", 1)}"></label>'
                  f'<label class="check"><input type="checkbox" name="enabled" value="1"{" checked" if c.get("enabled", True) else ""}> Active</label>'
                  f'<button>{"Save changes" if cur else "Add task"}</button></form>')
+        body += watch.section(user, everything, SCHED_RUNNING, edit)
         return self.send_html(page("Scheduled tasks", body, user))
 
     # ---------- jobs ----------
@@ -2985,6 +3009,9 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             try:
                 obj = json.loads(body)
                 tool, params = obj.get("tool"), obj.get("params") or {}
+                if replies.tool(self, user, chat, obj):
+                    return
+                left = client_gone(self.connection)
                 repeated = repeat_check(user, chat, tool, params) if not service else None
                 if repeated:
                     log("repeat check:", tool, "not run a third time for", user)
@@ -2997,17 +3024,17 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                     said = depth.spent(user, chat, tool)
                     if said:
                         return self.send_json({"plain_text_response": said})
-                held = None if part and part.known else leakguard.hold(user, chat, tool, params, gone=client_gone(self.connection))   # before the address is looked up
+                held = None if part and part.known else leakguard.hold(user, chat, tool, params, gone=replies.gone(self, left, True))   # before the address is looked up
                 if held:
                     return self.send_json({"plain_text_response": held})
-                problem = tool_url_problem(tool, params, client_gone(self.connection), part and part.known)
+                problem = tool_url_problem(tool, params, replies.stopped(self, left), part and part.known)
                 if problem:
                     uncount(user, chat, tool, params)
                     if problem == netguard.REFUSAL:
                         log("refused", tool, "for", user, "(address on this PC or the home network)")
                     return self.send_json({"plain_text_response": problem})
                 if client == "chat" and not service:
-                    said, self._depth = depth.before(user, chat, tool, params, client_gone(self.connection))
+                    said, self._depth = depth.before(user, chat, tool, params, replies.gone(self, left))
                     if said:
                         self._depth = None
                         return self.send_json({"plain_text_response": said})
@@ -3088,6 +3115,8 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                      f"the Reach App ({user}{' on ' + pc if pc else ''})" if client == "code" else f"a chat ({user})")
             use = ModelUse(label, None if service else self.session_token(), "research" if service else client).__enter__()
         try:
+            if use and replies.sent(self, user, chat, body, headers, use):
+                return
             return self._proxy(user, url, body, headers, tool, params, chat, use)
         finally:
             if self._depth:   # the request ended without an answer from the tool
@@ -3197,7 +3226,10 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                   '<script src="/reach/static/reach-report.js"></script>'       # first: it notes the page's errors
                   '<script src="/reach/static/reach-leak.js"></script>'
                   '<script src="/reach/static/reach.js"></script>'
-                  '<script src="/reach/static/reach-code.js"></script>')
+                  '<script src="/reach/static/reach-replies.js"></script>'
+                  '<script src="/reach/static/reach-export.js"></script>'
+                  '<script src="/reach/static/reach-code.js"></script>'
+                  '<script src="/reach/static/reach-help.js"></script>')
         data = data.replace("</head>", inject + "</head>", 1)
         data = re.sub(r"<title>[^<]*</title>", "<title>Reach Research/Code</title>", data, count=1)
         return data.encode("utf-8")
@@ -3234,6 +3266,8 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             # hang fix: a non-streamed request whose client leaves is closed upstream, so the slot is freed
             closer = UpstreamCloser(conn, client_gone(self.connection),
                                     f"the client of a non-streamed request went away ({use.label if use else user})")
+        elif self._reply:
+            closer = UpstreamCloser(conn, lambda run=self._reply: bool(run.halt), f"a reply of {user} was stopped")
         try:
             conn.request(self.command, self.path, body=body, headers=headers)
             r = conn.getresponse()
@@ -3260,7 +3294,6 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             if is_index:
                 raw = upstream(r.read)
                 if (r.getheader("Content-Encoding") or "").lower() == "gzip":
-                    import gzip
                     raw = gzip.decompress(raw)
                 return self.send_bytes(r.status, self.page_index(raw), ctype)
             if self._depth or self._part or tool in PACED and "event-stream" not in ctype:
@@ -3412,15 +3445,20 @@ def valid_name(name):
                 and not re.fullmatch(r"(con|prn|aux|nul|com\d|lpt\d)(\..*)?|local|unsorted", name, re.I))
 
 
+replies.setup(sys.modules[__name__])
+
+
 def main():
     srv = Server(LISTEN, Handler)
     store.q("delete from sessions where expires<?", (time.time(),))
     threading.Thread(target=clean_loop, daemon=True, name="clean").start()
+    threading.Thread(target=replies.loop, daemon=True, name="replies").start()
     with open(os.path.join(DATA, "gateway.pid"), "w", encoding="utf-8") as f:      # read by reach-server.ps1 stop
         f.write(str(os.getpid()))
     log(f"Reach gateway on http://{LISTEN[0]}:{LISTEN[1]} -> model server {UPSTREAM[0]}:{UPSTREAM[1]}")
     if os.environ.get("REACH_NO_SCHEDULER") != "1":   # test copies never run scheduled tasks
         threading.Thread(target=scheduler_loop, daemon=True, name="scheduler").start()
+        watch.after_start()       # a first look that the restart cut off runs soon
     with open(os.path.join(DATA, "gateway.port"), "w", encoding="utf-8") as f:   # for the tool servers
         f.write(str(LISTEN[1]))
 
@@ -3432,16 +3470,17 @@ def main():
                 log("search by meaning: memory of", name, "left out:", type(e).__name__)
             yield from (r[3] for r in nbcore.book_texts(name))
             yield from (r[5] for r in reachdata.chat_texts(name))
-    threading.Thread(target=meaning.loop, args=(lambda: not BUSY and running_job() is None and not SCHED_RUNNING, all_texts, log),
+    def idle():
+        """Nothing uses the model or waits for it: no request, research job, scheduled task, left reply or deep search."""
+        return not BUSY and running_job() is None and not SCHED_RUNNING and not deepwork.active()
+    threading.Thread(target=meaning.loop, args=(idle, all_texts, log),
                      daemon=True, name="meaning").start()
     threading.Thread(target=slot_watchdog, daemon=True, name="slot-watchdog").start()   # hang fix: logging only
     threading.Thread(target=page_self_test_loop, daemon=True, name="page-self-test").start()
     threading.Thread(target=deliver_deep_loop, daemon=True, name="deep-answers").start()
-    threading.Thread(target=reach_backup.loop, args=(lambda: not BUSY and running_job() is None and not SCHED_RUNNING and not deepwork.active()
-, log), daemon=True, name="backup").start()
+    threading.Thread(target=reach_backup.loop, args=(idle, log), daemon=True, name="backup").start()
     if os.environ.get("REACH_NO_SCHEDULER") != "1":   # test copies never update themselves
-        threading.Thread(target=updater.loop, args=(lambda quiet: time.time() - ACTIVITY[0] >= quiet and not BUSY and not WORKING and not bakes.running()
-                                                    and running_job() is None and not deepwork.active() and not SCHED_RUNNING, log),
+        threading.Thread(target=updater.loop, args=(lambda quiet: time.time() - ACTIVITY[0] >= quiet and idle() and not WORKING and not bakes.running(), log),
                          daemon=True, name="updater").start()
     srv.serve_forever()
 
@@ -3456,7 +3495,6 @@ def upstream_text(path):
         if r.status != 200:
             raise OSError(f"{path}: {r.status}")
         if (r.getheader("Content-Encoding") or "").lower() == "gzip":
-            import gzip
             raw = gzip.decompress(raw)
         return raw.decode("utf-8", "replace")
     finally:

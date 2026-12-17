@@ -820,6 +820,12 @@ def sched_next(t, after=None):
             return None
         return None if t.get("last_run") else ts      # a one-time task missed while Reach was off runs at start
     lt = time.localtime(after)
+    if kind == "6h":            # a watch: at the time given and every 6 hours from it, by the wall clock (also on the day it changes)
+        for k in range(0, 12):
+            ts = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday - 1, hh + 6 * k, mm, 0, 0, 0, -1))
+            if ts > after:
+                return ts
+        return after + 6 * 3600
     for add in range(0, 8):
         day = time.localtime(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + add, hh, mm, 0, 0, 0, -1)))
         ts = time.mktime(day)
@@ -854,6 +860,8 @@ def sched_save(user, task):
          "repeat": repeat, "time": task["time"], "day": int(task.get("day") or 0), "date": task.get("date") or "",
          "hours": max(0.25, min(12.0, float(task.get("hours") or 1))), "enabled": bool(task.get("enabled", True))}
     old = next((x for x in items if x["id"] == t["id"]), None)
+    if old and old.get("kind") == "watch":
+        raise ValueError("Change a watch in its own form.")
     if old:
         for k in ("last_run", "last_status", "last_chat", "runs"):
             if k in old:
