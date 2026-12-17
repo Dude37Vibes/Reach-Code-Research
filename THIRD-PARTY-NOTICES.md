@@ -83,13 +83,16 @@ Built from the `python:3.13-slim` Docker Official Image ([docker-library/python]
 
 ## The CS2 map builder add-on
 
-The add-on is Reach's own code; nothing below is included. The layout of the map file was learned from the first two projects and their test files; Blender and the CS2 Workshop Tools are programs you install yourself.
+The add-on is Reach's own code; nothing below is included. The layout of the map file was learned from the first three projects and their test files; Blender and the CS2 Workshop Tools are programs you install yourself.
 
 | What | By | Link | Licence |
 |---|---|---|---|
-| Valve Resource Format (map and mesh layout) | Valve Resource Format contributors | [github.com/ValveResourceFormat/ValveResourceFormat](https://github.com/ValveResourceFormat/ValveResourceFormat) | MIT |
+| Valve Resource Format (map and mesh layout, the game's file formats) | Valve Resource Format contributors | [github.com/ValveResourceFormat/ValveResourceFormat](https://github.com/ValveResourceFormat/ValveResourceFormat) | MIT |
+| meshoptimizer (the vertex and triangle coding in the game's models) | Arseny Kapoulkine | [github.com/zeux/meshoptimizer](https://github.com/zeux/meshoptimizer) | MIT |
 | Datamodel.NET (the DMX text format) | Tom Edwards, Valve Resource Format contributors | [github.com/ValveResourceFormat/Datamodel.NET](https://github.com/ValveResourceFormat/Datamodel.NET) | MIT |
 | Blender | Blender Foundation and contributors | [blender.org](https://www.blender.org) | GPL-3.0-or-later |
+| Poly Haven (textures and models; online, only what you pick is downloaded into your project) | Poly Haven and its authors | [polyhaven.com](https://polyhaven.com) | [CC0](https://polyhaven.com/license) |
+| ambientCG (textures; online, only what you pick is downloaded into your project) | Lennart Demes and contributors | [ambientcg.com](https://ambientcg.com) | [CC0](https://docs.ambientcg.com/license/) |
 | Counter-Strike 2 and its Workshop Tools | Valve Corporation | [store.steampowered.com/app/730](https://store.steampowered.com/app/730/CounterStrike_2/) | Steam Subscriber Agreement |
 
 ## The Python code navigation add-on

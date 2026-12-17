@@ -17,7 +17,7 @@ namespace ReachCode
     public static class MapBuilder
     {
         public const string Id = "map-builder";
-        public static readonly string[] ToolNames = { "map_start", "map_run", "map_view", "map_export", "map_compile" };
+        public static readonly string[] ToolNames = { "map_start", "map_run", "map_view", "map_selected", "map_check", MapProps.Tool, MapAssets.Tool, "map_plan", "map_export", "map_compile", "map_play" };
         static string LinkFile { get { return Path.Combine(Paths.Local, "blender-link.json"); } }
 
         public static ToolResult Call(string tool, Dictionary<string, object> a, string project, Func<bool> stopped)
@@ -25,12 +25,13 @@ namespace ReachCode
             if (!Addons.Active(Id) || !Addons.Installed(Id)) return ToolResult.Err("The CS2 map builder isn't installed. The user can install it with the Reach App button at the top of the chat.");
             switch (tool)
             {
-                case "map_start": return Start(a, project, stopped);
+                case "map_start": return MapPlan.AfterStart(Start(a, project, stopped), project, stopped);
+                case "map_plan": return MapPlan.Call(a, project, stopped);
                 case "map_run":
                     {
                         var code = Json.Str(a, "code", "");
                         if (code.Trim().Length == 0) return ToolResult.Err("No code given.");
-                        var r = Ask("run", Json.D("code", code, "title", Json.Str(a, "title", "")), 120, stopped);
+                        var r = Ask("run", Json.D("code", code, "title", Json.Str(a, "title", ""), "picked", Json.Sub(a, "picked")), 120, stopped);
                         var error = Json.Str(r, "error");
                         var text = (error != null ? "The step failed. What Reach's own building functions did in it was taken back; what the step changed through bpy itself stays changed:\n" + error + "\n" : "Done.\n") +
                                    (Json.Str(r, "output", "").Length > 0 ? "Output:\n" + Json.Str(r, "output") + "\n" : "") + Describe(r);
@@ -43,8 +44,12 @@ namespace ReachCode
                         // a data: line is how the chat page turns a tool's picture into one the model sees
                         return ToolResult.Ok("Blender's 3D view (" + from + (from == "t" || from == "ct" ? "; zones and markers hidden" : "; T buy zone orange, CT buy zone blue, bomb site A red, B purple, spawns and lamps yellow") + "):\ndata:image/png;base64," + Json.Str(r, "png"));
                     }
+                case "map_selected": return ToolResult.Ok(Json.Str(Ask("selected", Json.D(), 30, stopped), "text", ""));
+                case "map_check": return MapCheck.Call(a, stopped);
+                case MapProps.Tool: return MapProps.Find(a, stopped);
                 case "map_export": return Export(a, project, stopped);
-                case "map_compile": return Compile(a, project, stopped);
+                case "map_compile": return MapLight.Alone(stopped, () => Compile(a, project, stopped));
+                case "map_play": return MapLight.Alone(stopped, () => MapPlay.Play(a, project, stopped));
             }
             return ToolResult.Err("Unknown tool: " + tool);
         }
@@ -62,10 +67,15 @@ namespace ReachCode
             return "Map in Blender now: " + Json.Int(r, "blocks", 0) + " block(s)" +
                    (Json.Arr(r, "names").Count > 0 ? " (" + string.Join(", ", Json.Arr(r, "names").Select(Convert.ToString)) + ")" : "") +
                    (ents != null && ents.Count > 0 ? "; " + string.Join(", ", ents.Select(e => e.Value + " x " + e.Key)) : "") + "." +
+                   (Json.Str(r, "selected") != null ? "\nSelected by the user in Blender: " + Json.Str(r, "selected") + "." : "") +
+                   (Json.Arr(r, "broken").Count > 0 ? "\nA part of the map builder doesn't work; tell the user, and that installing the add-on again may help: " + string.Join("; ", Json.Arr(r, "broken").Select(Convert.ToString)) + "." : "") +
                    (Json.Arr(r, "look").Count > 0 ? "\nReach checked the places and found real faults. Put these right before you say it is done: " + string.Join("; ", Json.Arr(r, "look").Select(Convert.ToString)) + "." : "");
         }
 
-        static Dictionary<string, object> Link()
+        /// <summary>A Blender that Reach opened is there.</summary>
+        internal static bool Linked { get { return Link() != null; } }
+
+        internal static Dictionary<string, object> Link()
         {
             try
             {
@@ -76,7 +86,7 @@ namespace ReachCode
             catch { return null; }
         }
 
-        static Dictionary<string, object> Ask(string op, Dictionary<string, object> args, int seconds, Func<bool> stopped)
+        internal static Dictionary<string, object> Ask(string op, Dictionary<string, object> args, int seconds, Func<bool> stopped)
         {
             var link = Link();
             if (link == null) throw new InvalidOperationException("Blender isn't open. Use map_start first.");
@@ -131,6 +141,7 @@ namespace ReachCode
                                                 "--python \"" + Path.Combine(Addons.Folder(Id), "reach_blender.py") + "\"") { UseShellExecute = false, WorkingDirectory = project };
             psi.EnvironmentVariables["REACH_BLENDER_SECRET"] = Text.RandomId(24);
             psi.EnvironmentVariables["REACH_BLENDER_LINK"] = LinkFile;
+            psi.EnvironmentVariables["REACH_CS2"] = MapProps.GameFolder() ?? "";
             // its settings, recent files and caches go here, not into the user's own Blender settings
             psi.EnvironmentVariables["BLENDER_USER_RESOURCES"] = Paths.Dir(Path.Combine(Paths.Local, "blender"));
             var p = Process.Start(psi);
@@ -149,7 +160,7 @@ namespace ReachCode
 
         // ---------------------------------------------------------------- Counter-Strike 2
         /// <summary>The CS2 folder, the addon's folder name as it is on disk and the checked map name, or an error.</summary>
-        static ToolResult Target(Dictionary<string, object> a, out string cs2, out string addon, out string map)
+        internal static ToolResult Target(Dictionary<string, object> a, out string cs2, out string addon, out string map)
         {
             addon = null;
             map = Json.Str(a, "map", "").Trim();
@@ -167,7 +178,7 @@ namespace ReachCode
             return null;
         }
 
-        static ToolResult Export(Dictionary<string, object> a, string project, Func<bool> stopped)
+        internal static ToolResult Export(Dictionary<string, object> a, string project, Func<bool> stopped)
         {
             string cs2, addon, map;
             var bad = Target(a, out cs2, out addon, out map);
@@ -182,6 +193,7 @@ namespace ReachCode
                     blendBackup = Path.Combine(Paths.Dir(Path.Combine(Paths.Local, "maps", "backups")), addon + "-" + map + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".blend");
                     File.Copy(blend, blendBackup, true);
                 }
+                MapAssets.Link(project, stopped);                              // free library items in the map get their newest content
                 var r = Ask("export", Json.D("path", temp, "blend", blend), 300, stopped);
                 var dest = Path.Combine(Paths.Dir(Path.Combine(cs2, @"content\csgo_addons", addon, "maps")), map + ".vmap");
                 string backup = null;
@@ -191,16 +203,17 @@ namespace ReachCode
                     File.Copy(dest, backup, true);
                 }
                 File.Copy(temp, dest, true);
+                var items = MapAssets.Export(project, Path.Combine(cs2, @"content\csgo_addons", addon), map, (op, args, seconds) => Ask(op, args, seconds, stopped));
                 var warn = Json.Arr(r, "warnings").Select(Convert.ToString).ToList();
                 return ToolResult.Ok("Wrote " + dest + " (" + Json.Int(r, "blocks", 0) + " blocks, " + Json.Int(r, "entities", 0) + " entities)." +
                     (backup != null ? "\nThe map file that was there is kept as " + backup : "") + "\nBlender file: " + Json.Str(r, "blend") + (blendBackup != null ? "\nThe Blender file that was there is kept as " + blendBackup : "") +
-                    (warn.Count > 0 ? "\nLook at these: " + string.Join("; ", warn) + "." : "") + "\nNext: map_compile. Hammer can also open the file.");
+                    (warn.Count > 0 ? "\nLook at these: " + string.Join("; ", warn) + "." : "") + items + "\nNext: map_compile. Hammer can also open the file.");
             }
             finally { try { File.Delete(temp); } catch { } }
         }
 
         /// <summary>A folder in the project that bakes the lighting on another PC with one double-click, or null.</summary>
-        static string BakeFolder(string project, string map, string vmap, string vpk)
+        static string BakeFolder(string project, string map, string vmap, string vpk, MapLight.Files files)
         {
             try
             {
@@ -208,13 +221,14 @@ namespace ReachCode
                 foreach (var f in new[] { "bake-lighting.ps1", "START-HERE.cmd" }) File.Copy(Path.Combine(Addons.Folder(Id), f), Path.Combine(to, f), true);
                 foreach (var old in Directory.GetFiles(to, "*.vmap")) File.Delete(old);
                 File.Copy(vmap, Path.Combine(to, map + ".vmap"), true);
+                MapLight.CopyTo(files, to);
                 File.WriteAllText(Path.Combine(to, "where-it-goes.txt"), vpk + "\r\n");
                 return to;
             }
             catch (Exception e) { Log.W("bake folder: " + e.Message); return null; }
         }
 
-        static ToolResult Compile(Dictionary<string, object> a, string project, Func<bool> stopped)
+        internal static ToolResult Compile(Dictionary<string, object> a, string project, Func<bool> stopped)
         {
             string cs2, addon, map;
             var bad = Target(a, out cs2, out addon, out map);
@@ -223,7 +237,11 @@ namespace ReachCode
             if (!File.Exists(vmap)) return ToolResult.Err("No such map file: " + vmap + ". Use map_export first.");
             var vpk = Path.Combine(cs2, @"game\csgo_addons", addon, "maps", map + ".vpk");
             bool light = Json.Bool(a, "lighting", true);
+            var known = MapLight.Known(a, vmap, vpk, light);
+            if (known != null) return known;
             var bin = Path.Combine(cs2, @"game\bin\win64");
+            var items = MapAssets.Compile(cs2, addon, map, stopped);           // first the free library items it uses
+            if (stopped()) return ToolResult.Err("The compile was stopped by the user.");
             // visibility is left out: a small map doesn't need it
             var args = "-fshallow -unbufferedio -noassert -nompi -nop4 -i \"" + vmap + "\" -world -phys -nav" +
                        (light ? " -bakelighting -lightmapMaxResolution 512 -lightmapVRadQuality 0" : "");
@@ -244,7 +262,7 @@ namespace ReachCode
                         bool stop = stopped();
                         if (!stop && sw.Elapsed.TotalMinutes < 60) continue;
                         Tools.KillTree(p);
-                        return ToolResult.Err(stop ? "Stopped by the user." : "Stopped after an hour.");
+                        return ToolResult.Err((stop ? "The compile was stopped by the user." : "The compile was stopped after an hour.") + MapPlay.Old(vpk, began, map));
                     }
                 }
                 finally { Tools.Untrack(p); }
@@ -259,21 +277,21 @@ namespace ReachCode
                     try { File.Copy(logFile, keep, true); } catch { }
                     var plain = new Dictionary<string, object>(a); plain["lighting"] = false;
                     var second = Compile(plain, project, stopped);
-                    var folder = BakeFolder(project, map, vmap, vpk);
-                    return new ToolResult { IsError = second.IsError, Text = "The lighting could not be baked: CS2's tool needs a graphics card with ray tracing, and it says this PC's card or driver can't do that. " +
-                        "Trying again here won't help. " + (folder == null ? "A PC with such a card and the Workshop Tools can bake it from the same .vmap file." :
-                        "Another PC with such a card can, with Counter-Strike 2 and the Workshop Tools but without Reach: the user copies the folder " + folder +
+                    var files = MapLight.Uses(vmap, vpk);
+                    var folder = BakeFolder(project, map, vmap, vpk, files);
+                    var sent = second.IsError ? "" : MapLight.Send(addon, map, vmap, vpk, files, stopped);
+                    return new ToolResult { IsError = second.IsError, Text = MapLight.NotBaked + ": CS2's tool needs a graphics card with ray tracing, and it says this PC's card or driver can't do that. " +
+                        "Trying again here won't help. " + sent + files.Note + (folder == null ? "A PC with such a card and the Workshop Tools can bake it from the same .vmap file." :
+                        "By hand, on any PC with such a card, Counter-Strike 2 and the Workshop Tools: the user copies the folder " + folder +
                         " there, stops Reach Server if it runs there, double-clicks \"START-HERE.cmd\", and copies the finished " + map + ".vpk back over " + vpk + ".") + " Log: " + keep + "\nReach compiled the map without baked lighting instead:\n" + second.Text };
                 }
                 bool made = File.Exists(vpk) && File.GetLastWriteTimeUtc(vpk) >= began;
-                bool good = p.ExitCode == 0 && made;
-                var lines = log.Split('\n').Where(x => x.Trim().Length > 0).ToList();
-                var tail = string.Join("\n", lines.Skip(Math.Max(0, lines.Count - 40)));
+                bool good = p.ExitCode == 0 && made && log.IndexOf("Map build FAILED", StringComparison.OrdinalIgnoreCase) < 0;
                 var head = good
                     ? "Compiled in " + (int)sw.Elapsed.TotalSeconds + " s: " + vpk + "\nTo play: start CS2 with the Workshop Tools and the addon " + addon + ", then type in its console: map " + map + "\n"
                     : "The compile didn't finish well (exit code " + p.ExitCode + (made ? "" : ", no new " + map + ".vpk") + "). If CS2 has this map open, it must be closed first." +
                       (light ? " If the messages are about lighting, try again with lighting false." : "") + "\n";
-                return new ToolResult { Text = head + "Full log: " + logFile + "\nLast lines:\n" + (tail.Length > 6000 ? tail.Substring(tail.Length - 6000) : tail), IsError = !good };
+                return new ToolResult { Text = head + MapPlay.Report(log, good) + (good ? "" : MapPlay.Old(vpk, began, map)) + items + "\nFull log: " + logFile, IsError = !good };
             }
         }
     }

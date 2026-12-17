@@ -25,8 +25,9 @@ namespace ReachCode
         public static readonly HashSet<string> ComputerTools = new HashSet<string> {
             "computer_screenshot", "computer_click", "computer_type", "computer_key", "computer_scroll" };
 
-        // The map builder's tools that start a program, run Python in Blender or write files (map_view only looks).
-        public static readonly HashSet<string> MapTools = new HashSet<string> { "map_start", "map_run", "map_export", "map_compile" };
+        // The map builder's tools that start a program, run Python in Blender or write files. map_view, map_selected, map_check and map_find only look;
+        // map_plan only draws and keeps its own map-plan.json; map_assets has its own rule: the user's pick (MapAssets.cs).
+        public static readonly HashSet<string> MapTools = new HashSet<string> { "map_start", "map_run", "map_export", "map_compile", "map_play" };
 
         // What auto mode stops and asks about.
         static readonly Regex[] Risky = {
@@ -125,7 +126,7 @@ namespace ReachCode
             if (tool == "run_command" && Regex.IsMatch(spec, @"ReachCode|\\\.reach\\settings\.json", RegexOptions.IgnoreCase) && mode != "bypass")
                 return new Decision(Verdict.Ask, "This command mentions Reach App's own files.");
 
-            bool acts = EditTools.Contains(tool) || MapTools.Contains(tool) || ComputerTools.Contains(tool) || tool == "run_command" || tool.StartsWith("mcp__");
+            bool acts = EditTools.Contains(tool) || MapTools.Contains(tool) || MapAssets.Downloads(tool, args) || ComputerTools.Contains(tool) || tool == "run_command" || tool.StartsWith("mcp__");
             foreach (var r in settings.Deny) if (RuleMatches(r, tool, spec)) return new Decision(Verdict.Deny, "Blocked by the rule " + r + ".");
             if (mode != "bypass")
                 foreach (var r in settings.AskRules) if (RuleMatches(r, tool, spec)) return new Decision(Verdict.Ask, "The rule " + r + " says to ask.");
@@ -141,13 +142,13 @@ namespace ReachCode
                 // an approved hook runs whatever its script says at that moment
                 if (EditTools.Contains(tool) && RunByHook(spec, settings))
                     return new Decision(Verdict.Ask, "One of your hooks may run this file.");
-                if (mode == "plan" && (tool == "run_command" || MapTools.Contains(tool)))
+                if (mode == "plan" && (tool == "run_command" || MapTools.Contains(tool) || MapAssets.Downloads(tool, args)))
                     return new Decision(tool == "run_command" && ReadCommand.IsFree(args, project, settings) ? Verdict.Allow : Verdict.Ask, null);   // allow rules don't widen Plan mode
             }
             foreach (var r in settings.Allow) if (RuleMatches(r, tool, spec, true)) return new Decision(Verdict.Allow, null);
             if (tool == "run_command" && sessionAllow.Contains(AlwaysKey(args, project))) return new Decision(Verdict.Allow, null);
 
-            if (MapTools.Contains(tool)) return new Decision(Verdict.Ask, null);
+            if (MapTools.Contains(tool) || MapAssets.Downloads(tool, args)) return new Decision(Verdict.Ask, null);
             // tools of MCP servers on this PC can do anything their program does: treat them like commands
             if (tool.StartsWith("mcp__"))
             {

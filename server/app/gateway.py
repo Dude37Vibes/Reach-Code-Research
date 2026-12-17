@@ -18,6 +18,7 @@ import citecheck  # noqa: E402  (which of an answer's sources were really read)
 import pace  # noqa: E402
 import pagecheck  # noqa: E402  (the chat page self-test)
 import updater  # noqa: E402  (Reach Server's own updates)
+import bakes  # noqa: E402  (maps that wait for their lighting to be baked on this PC)
 import depth  # noqa: E402  (quick or deep web search)
 import deepwork  # noqa: E402  (what a deep search does)
 import leakguard  # noqa: E402  (asks before private text goes out)
@@ -817,6 +818,7 @@ def clean_loop():
             for (name,) in store.q("select name from users"):
                 nbcore.clean_uploads(name, lambda f, name=name: store.q(
                     "select 1 from convs where user=? and instr(data, ?) limit 1", (name, json.dumps(f, ensure_ascii=False)[1:-1]), one=True))
+            bakes.clean()
         except Exception as e:  # noqa: BLE001
             log("cleaning up:", type(e).__name__, e)
         time.sleep(86400)
@@ -825,6 +827,8 @@ def clean_loop():
 def scheduler_loop():
     while True:
         time.sleep(30)
+        if bakes.running():       # the model is away; what is due runs afterwards
+            continue
         try:
             for user, t in reachdata.sched_all():
                 if not t.get("enabled", True) or not t.get("next_run") or t["next_run"] > time.time():
@@ -2474,6 +2478,8 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             return self.send_json(busy_status(self.session_token(), (query.get("client") or ["chat"])[0]))
         if sub.startswith("code/"):
             return self.code_api(user, sub[len("code/"):], query)
+        if sub == "bakes" or sub.startswith("bakes/"):
+            return bakes.handle(self, user, store.q("select admin from users where name=?", (user,), one=True)[0], sub[6:], query)
         if sub in ("notebooks/of", "notebooks/delete") and self.command == "POST":
             ids = [str(i) for i in (json.loads(self.body() or b"{}").get("ids") or [])][:2000]
             job = running_job()
@@ -2978,7 +2984,8 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                     return
             if "reach-signout=1" in url.query:      # the page that signs out comes from there
                 return self.redirect("/reach/logout")
-            return self.send_html(page("Reach is starting", "<p>The model is still loading (or stopped). Wait a moment and refresh.</p>"), 502)
+            return self.send_html(page("Reach is starting", "<p>" + ("A map's lighting is being baked on this PC, so the model is away. It comes back by itself when that is done."
+                                  if bakes.running() else "The model is still loading (or stopped). Wait a moment and refresh.") + "</p>"), 502)
         ctype = r.getheader("Content-Type", "")
         is_index = self.command == "GET" and "text/html" in ctype and url.path in ("/", "/index.html")
 
@@ -3171,7 +3178,7 @@ def main():
     threading.Thread(target=reach_backup.loop, args=(lambda: not BUSY and running_job() is None and not SCHED_RUNNING
 , log), daemon=True, name="backup").start()
     if os.environ.get("REACH_NO_SCHEDULER") != "1":   # test copies never update themselves
-        threading.Thread(target=updater.loop, args=(lambda quiet: time.time() - ACTIVITY[0] >= quiet and not BUSY and not WORKING
+        threading.Thread(target=updater.loop, args=(lambda quiet: time.time() - ACTIVITY[0] >= quiet and not BUSY and not WORKING and not bakes.running()
                                                     and running_job() is None and not SCHED_RUNNING, log),
                          daemon=True, name="updater").start()
     srv.serve_forever()

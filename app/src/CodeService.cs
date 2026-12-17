@@ -24,6 +24,7 @@ namespace ReachCode
             public string Thorough;                                          // the message Thorough was chosen for, until it starts (Attempts.cs)
             public Checkpoints Cp;
             public readonly SelfCheck Check = new SelfCheck();
+            public AssetChoice Assets = new AssetChoice();                   // free library items the user saw and picked (MapAssets.cs)
             public List<string> Allow = new List<string>();                 // "always allow" in this chat (read-only commands)
             public List<Dictionary<string, object>> Changes = new List<Dictionary<string, object>>();
             public List<object> Todos = new List<object>();
@@ -35,6 +36,7 @@ namespace ReachCode
             public string Id, Chat, Tool;
             public Dictionary<string, object> Show;
             public bool CanAlways;
+            public string[] Choices;                                         // further answers this card has, such as pick:3
             public string Answer;                                            // allow | always | deny; on Thorough's first card also normal
             public bool Clicked;                                             // the user's own click, not Stop
             public readonly ManualResetEvent Done = new ManualResetEvent(false);
@@ -128,7 +130,7 @@ namespace ReachCode
                 if (chats.TryGetValue("new", out n) && n.Turn > 0)      // its first message was sent; before that, what was chosen stays with the new chat
                 {
                     chat.Project = n.Project; chat.Mode = n.Mode; chat.Turn = n.Turn; chat.Allow = n.Allow; chat.Todos = n.Todos;
-                    chat.InstructionsGiven = n.InstructionsGiven; chat.Thorough = n.Thorough;
+                    chat.InstructionsGiven = n.InstructionsGiven; chat.Thorough = n.Thorough; chat.Assets = n.Assets;
                     // the first message's file changes and their backups come along, so Changes, Undo and Rewind see them
                     chat.Cp = n.Cp; chat.Cp.Turn = n.Turn; Watch(chat);
                     lock (n.Changes) lock (chat.Changes) chat.Changes.InsertRange(0, n.Changes);
@@ -198,7 +200,7 @@ namespace ReachCode
             {
                 case "/rc/context":
                     current = chat.Id;
-                    if (Json.Bool(b, "newTurn", false)) { Used(); chat.Thorough = Json.Bool(b, "thorough", false) ? Json.Str(b, "text") : null; chat.Turn++; chat.Cp.Turn = chat.Turn; if (chat.Cp.Changes.Count > 0) SaveChats(); }
+                    if (Json.Bool(b, "newTurn", false)) { chat.Assets.Heard(Json.Str(b, "said")); Used(); chat.Thorough = Json.Bool(b, "thorough", false) ? Json.Str(b, "text") : null; chat.Turn++; chat.Cp.Turn = chat.Turn; if (chat.Cp.Changes.Count > 0) SaveChats(); }
                     return Response.JsonOf(State(chat));
                 case "/rc/state": return Response.JsonOf(State(chat));
                 case "/rc/thorough": SetThorough(b); return Response.JsonOf(State(chat));   // on or off, and its time limit
@@ -249,7 +251,7 @@ namespace ReachCode
                         var a = Json.Str(b, "answer", "deny");
                         if (a == "always" && !p.CanAlways) a = "allow";
                         p.Clicked = true;
-                        p.Answer = a == "allow" || a == "always" || (a == "normal" && p.Tool == "thorough") ? a : "deny";
+                        p.Answer = a == "allow" || a == "always" || (a == "normal" && p.Tool == "thorough") || (p.Choices != null && p.Choices.Contains(a)) ? a : "deny";
                         p.Done.Set();
                         return Response.JsonOf(Json.D("ok", true));
                     }
@@ -276,6 +278,7 @@ namespace ReachCode
                         }
                         return Response.JsonOf(Json.D("message", firstPerFile.Count == 0 ? "No file changes to put back." : (done == 0 ? "Nothing was put back." : "Put back " + done + " file(s) as they were before message " + turn + ".") + kept, "state", State(chat)));
                     }
+                case "/rc/userpicks": chat.Assets.Auto = false; return Response.JsonOf(State(chat));   // Reach no longer chooses library items itself
                 case "/rc/stop":
                     Stop(chat);
                     return Response.JsonOf(Json.D("ok", true));
@@ -300,7 +303,7 @@ namespace ReachCode
                 "time", Json.Str(x, "time"), "undone", Json.Bool(x, "undone", false), "created", !Json.Bool(x, "existed", true), "diff", x.ContainsKey("diff") ? x["diff"] : null)).ToList();
             return Json.D("chat", c.Id, "project", c.Project ?? lastProject, "projectChosen", c.Project != null, "mode", c.Mode, "modes", Modes, "turn", c.Turn,
                           "pending", p, "waitingElsewhere", others, "changes", ch, "todos", c.Todos, "running", running, "version", App.Version, "agents", AgentRows(c),
-                          "update", App.UpdateState, "updateError", App.UpdateError, "thorough", ThoroughState(c));
+                          "update", App.UpdateState, "updateError", App.UpdateError, "thorough", ThoroughState(c), "reachChooses", c.Assets.Auto);
         }
 
         static List<object> AgentRows(Chat c)
@@ -446,15 +449,22 @@ namespace ReachCode
                 d = new Decision(Verdict.Ask, "This command could delete, overwrite, send or change something important, so it always asks.");
             if (tool == "map_run" && chat.Mode == "acceptEdits" && d.V == Verdict.Ask && d.Reason == null && MapBuilder.OnlySteps(Json.Str(args, "code", "")))
                 d = new Decision(Verdict.Allow, null);   // only the add-on's building functions: shown live and undone with Ctrl+Z
-            if (chat.Mode == "plan" && d.V == Verdict.Ask && (tool == "run_command" || Permissions.MapTools.Contains(tool) || Permissions.EditTools.Contains(tool)))
+            if (chat.Mode == "plan" && d.V == Verdict.Ask && (tool == "run_command" || Permissions.MapTools.Contains(tool) || MapAssets.Downloads(tool, args) || Permissions.EditTools.Contains(tool)))
                 d = new Decision(Verdict.Deny, "Plan mode is on: only reading and read-only commands. Present your plan to the user; they switch the mode to Ask or Accept edits when they agree.");
             if (d.V == Verdict.Ask && settings.ProjectAllow.Count + settings.ProjectDirectories.Count > 0 && settings.Broken == null && ProjectRules(chat, settings, project, stopped))
             {
                 d = Permissions.Decide(tool, args, chat.Mode, project, settings, chat.Allow);
                 if (d.V == Verdict.Allow && command != null && Permissions.IsRisky(command)) d = new Decision(Verdict.Ask, "This command could delete, overwrite, send or change something important, so it always asks.");
             }
+            if (d.V != Verdict.Deny && MapAssets.Downloads(tool, args))
+            {
+                var no = MapAssets.NotChosen(chat.Assets, args, project);     // in every mode the user picks, unless they let Reach choose
+                if (no != null) return ToolResult.Err(no);
+                if (d.V == Verdict.Ask && d.Reason == null && MapAssets.Settled(chat.Assets, args, project, chat.Mode)) d = new Decision(Verdict.Allow, null);
+            }
             if (stopped()) return ToolResult.Err(StoppedText);
             if (d.V == Verdict.Deny) return ToolResult.Err(d.Reason ?? "Not allowed.");
+            if (tool == "map_play") { var cant = MapPlay.Before(args); if (cant != null) return cant; }   // no card for what can't work
             if (d.V == Verdict.Ask)
             {
                 var answer = Ask(chat, tool, args, project, d.Reason, stopped);
@@ -466,6 +476,7 @@ namespace ReachCode
             var blocked = PreHooks(chat, settings, tool, args, project, stopped);
             if (stopped()) return ToolResult.Err(StoppedText);      // also when a hook was waiting for an answer or cut off
             if (blocked != null) return blocked;
+            if (tool == "map_run") args["picked"] = chat.Assets.ForBlender(project);   // what the user picked of the game; never what the model says
             ToolResult r;
             switch (tool)
             {
@@ -487,10 +498,12 @@ namespace ReachCode
                 case "task": r = RunTask(chat, args, project, stopped); break;
                 case "code_definition": case "code_references": case "code_problems":
                     r = CodeNav.Call(tool, args, project, stopped); break;
-                case "map_start": case "map_run": case "map_view": case "map_export": case "map_compile":
+                case "map_start": case "map_run": case "map_view": case "map_selected": case "map_check": case "map_find": case "map_plan": case "map_export": case "map_compile": case "map_play":
                     r = MapBuilder.Call(tool, args, project, stopped); break;
+                case MapAssets.Tool: r = AssetTool(chat, args, project, stopped); break;
                 default: return ToolResult.Err("Unknown tool: " + tool);
             }
+            if (tool == "map_find" && !r.IsError) chat.Assets.ShowGame(r.Text);      // a pick counts only in a message after this
             if (r.Display != null && Json.Str(r.Display, "kind") == "diff")
             {
                 lock (chat.Changes)
@@ -535,6 +548,10 @@ namespace ReachCode
             }
             else if (tool == "map_run")
                 p.Show = Json.D("kind", "command", "command", Json.Str(args, "code", ""), "cwd", "Blender (Python)", "reason", reason, "description", Json.Str(args, "title"));
+            else if (tool == MapAssets.Tool)
+                p.Show = MapAssets.Card(chat.Assets, args, project, reason, stopped);
+            else if (tool == "map_play")
+                p.Show = MapPlay.Card(args, reason);
             else if (tool == "write_file")
             {
                 string old = "";

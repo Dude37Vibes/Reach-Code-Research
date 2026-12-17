@@ -110,6 +110,7 @@ namespace ReachCode
                 UpdateTick();
             };
             timer.Start();
+            MapLight.Start();
             RunWindow();
             GC.KeepAlive(mutex);
             return 0;
@@ -134,6 +135,12 @@ namespace ReachCode
             f.Show();
             if (f.WindowState == FormWindowState.Minimized) f.WindowState = FormWindowState.Normal;
             f.Activate();
+        }
+
+        /// <summary>A short message beside the clock, for something that finished while nobody asked.</summary>
+        public static void Tell(string text)
+        {
+            try { Window.Form.BeginInvoke(new Action(() => tray.ShowBalloonTip(15000, "Reach App", text, ToolTipIcon.Info))); } catch { }
         }
 
         public static void Quit(bool forUpdate = false)

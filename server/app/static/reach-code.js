@@ -62,6 +62,8 @@
   #rc-pop .rc-todo{padding:3px 0}
   #rc-dock{position:fixed;z-index:62;left:50%;transform:translateX(-50%);bottom:120px;width:min(760px,92vw);display:flex;flex-direction:column;gap:10px}
   .rc-card{background:var(--background,#18181b);border:1px solid #ffb74d88;border-radius:12px;padding:12px 14px;box-shadow:0 8px 28px #0009;font-size:13px}
+  .rc-card:not(.info){animation:rc-fade .2s ease-out}
+  @keyframes rc-fade{from{opacity:0}}
   .rc-card .t{font-weight:600;margin-bottom:6px}
   .rc-card .why{opacity:.75;margin:0 0 6px}
   .rc-card pre{margin:6px 0;max-height:300px;overflow:auto;background:#0c0c0e;border-radius:8px;padding:8px 10px;font:12px/1.45 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
@@ -83,10 +85,17 @@
   .rc-agent{background:var(--background,#18181b);border:1px solid #7aa2ff66;border-radius:12px;padding:6px 12px;font-size:13px;box-shadow:0 6px 20px #0007}
   .rc-agent summary{cursor:pointer;list-style:none}
   .rc-agent summary::-webkit-details-marker{display:none}
-  #rc-thorough{display:flex;justify-content:space-between;align-items:center;gap:10px;background:var(--background,#18181b);border:1px solid #7aa2ff66;border-radius:12px;padding:6px 12px;font-size:13px;box-shadow:0 6px 20px #0007}
-  #rc-thorough button{font:inherit;border:0;border-radius:8px;padding:3px 10px;cursor:pointer;background:#ffffff1a;color:#ff8a80}
+  #rc-thorough,#rc-reachpicks{display:flex;justify-content:space-between;align-items:center;gap:10px;background:var(--background,#18181b);border:1px solid #7aa2ff66;border-radius:12px;padding:6px 12px;font-size:13px;box-shadow:0 6px 20px #0007}
+  #rc-thorough button,#rc-reachpicks button{font:inherit;border:0;border-radius:8px;padding:3px 10px;cursor:pointer;background:#ffffff1a;color:#ff8a80}
   .rc-card details{margin:4px 0}
   .rc-card summary{cursor:pointer;font-family:ui-monospace,Consolas,monospace;font-size:12px;word-break:break-all}
+  .rc-choice{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin:8px 0}
+  .rc-choice>div{display:flex;flex-direction:column;gap:3px;font-size:12px;overflow-wrap:anywhere}
+  .rc-choice button{position:relative;padding:0;overflow:hidden;width:100%;aspect-ratio:1;border:2px solid transparent}
+  .rc-choice button:hover,.rc-choice button:focus-visible{border-color:#7aa2ff}
+  .rc-choice img{width:100%;height:100%;object-fit:cover;display:block}
+  .rc-choice .n{position:absolute;left:0;top:0;background:#000c;color:#fff;font-weight:700;font-size:15px;padding:2px 9px;border-radius:0 0 8px 0}
+  .rc-choice a{color:#7aa2ff}
   .rc-card.whole{max-height:70vh;overflow:auto}
   .rc-agent pre{margin:6px 0 2px;max-height:220px;overflow:auto;background:#0c0c0e;border-radius:8px;padding:6px 9px;font:12px/1.45 ui-monospace,Consolas,monospace;white-space:pre-wrap}
   `;
@@ -211,11 +220,14 @@
 
   // ---------- a new message from the user starts a new step (Rewind goes back to before a message)
   const inBox = (t) => t && t.closest && (t.closest('.cm-content') || t instanceof HTMLTextAreaElement);
-  const newTurn = () => { const extra = asked || {}; asked = null; call('/rc/context', { chat: chatId(), newTurn: true, ...extra }).then((s) => { state = s; render(); }).catch(() => {}); };
+  // typed: what the user wrote, without what is added to it (files, the Thorough line): only their own words can pick something
+  let typed = '';
+  const newTurn = () => { const extra = asked || {}, said = typed; asked = null; typed = ''; call('/rc/context', { chat: chatId(), newTurn: true, said, ...extra }).then((s) => { state = s; render(); }).catch(() => {}); };
   window.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' || e.shiftKey || e.isComposing || !inBox(e.target)) return;
-    if (passing || !v21()) { newTurn(); return; }
     const el = e.target.closest('.cm-content') || e.target, text = getText(el).trim();
+    if (!passing) typed = text;
+    if (passing || !v21()) { newTurn(); return; }
     const cmd = slashCommand(text), mentions = cmd ? [] : mentionNames(text);
     const deep = el === mainBox() && (!cmd || !!cmd.custom) && wantsThorough(text);
     if (!cmd && !mentions.length && !deep) { newTurn(); return; }
@@ -253,6 +265,17 @@
       dock.prepend(el);
     }
     el.querySelector('span').textContent = `Thorough: ${t.stage}, ${Math.floor(t.seconds / 60)} min (limit ${Math.round(t.limit / 60)} min)`;
+  }
+
+  // the user let Reach choose textures and models itself: always visible, and taken back with one click
+  function renderReachPicks() {
+    let el = document.getElementById('rc-reachpicks');
+    if (!state.reachChooses) { if (el) el.remove(); return; }
+    if (el) return;
+    el = document.createElement('div'); el.id = 'rc-reachpicks'; el.setAttribute('role', 'status');
+    el.innerHTML = '<span>Reach chooses textures, models and props itself in this chat</span><button title="From now on you pick each one yourself">Let me pick</button>';
+    el.querySelector('button').onclick = async () => { state = await call('/rc/userpicks', { chat: chatId() }); render(); };
+    dock.prepend(el);
   }
 
   // ---------- slash commands (/help, /clear, /init, /review, the user's own) and @file mentions
@@ -389,6 +412,7 @@
   document.addEventListener('click', (e) => {
     const b = e.target.closest && e.target.closest('button[type=submit], button[aria-label*="Send" i]');
     if (!b || b.closest('#rc-bar, #rc-dock, #rc-pop')) return;
+    if (!passing) { const box = mainBox(); typed = box ? getText(box).trim() : ''; }
     const el = passing || !canThorough() ? null : mainBox(), text = el ? getText(el).trim() : '';
     if (text && text[0] !== '/' && b === sendButton() && !/stop/i.test(b.getAttribute('aria-label') || b.title || '') && wantsThorough(text)) {
       e.preventDefault(); e.stopImmediatePropagation();
@@ -413,6 +437,7 @@
     renderCards();
     if (v21()) { renderAgents(); loadCommands(); }
     renderThorough();
+    renderReachPicks();
     if (!pop.hidden || open) renderPop();
     place();
   }
@@ -464,6 +489,7 @@
 
   // ---------- approval cards
   const shown = new Set();
+  let moved = 0;        // when a card went away, and the one above it took its place
   function renderCards() {
     // a reply in another chat goes on by itself and may need an answer there
     const others = (state.waitingElsewhere || []).filter((id) => id !== 'new');
@@ -477,7 +503,7 @@
       dock.prepend(note);
     }
     const ids = new Set(state.pending.map((p) => p.id));
-    for (const el of [...dock.querySelectorAll(':scope > .rc-card:not(.info)')]) if (!ids.has(el.dataset.id)) { el.remove(); shown.delete(el.dataset.id); }   // approval cards only: info cards and helper rows stay
+    for (const el of [...dock.querySelectorAll(':scope > .rc-card:not(.info)')]) if (!ids.has(el.dataset.id)) { el.remove(); shown.delete(el.dataset.id); moved = Date.now(); }   // approval cards only: info cards and helper rows stay
     for (const p of state.pending) {
       if (shown.has(p.id)) continue;
       shown.add(p.id);
@@ -501,17 +527,25 @@
           (s.files || []).map((f) => `<details${s.files.length <= 5 ? ' open' : ''}><summary>${esc(f.what)}: ${esc(f.path)}</summary><pre>${f.diff.split('\n').map(line).join('')}</pre></details>`).join('') +
           `<p class="why">The full files are in ${esc(s.folder)}. Undo and Rewind work afterwards.</p>`;
         buttons = '<button class="yes" data-d="allow">Use this change</button><button class="no" data-d="deny">Don’t use it</button>';
+      } else if (s.kind === 'choice') {      // numbered pictures to pick from, or one to say yes to
+        card.classList.add('whole');
+        const pic = (x) => `${x.picture && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(x.picture) ? `<img src="${x.picture}" alt="${esc(x.name)}">` : 'No picture: see its page'}${s.single ? '' : `<span class="n">${esc(x.n)}</span>`}`;
+        body = `<div class="t">${esc(s.title)}</div><div class="rc-choice">` + (s.items || []).map((x) =>
+          `<div><button data-d="${s.single ? 'allow' : 'pick:' + esc(x.n)}" title="${s.single ? 'Download' : 'Take'} ${esc(x.name)}">${pic(x)}</button><b>${s.single ? '' : esc(x.n) + '. '}${esc(x.name)}</b><span>${esc(x.library)}: ${esc(x.about)}</span>` +
+          `${/^https:\/\//.test(x.link || '') ? `<a href="${esc(x.link)}" target="_blank" rel="noopener noreferrer">Its page</a>` : ''}</div>`).join('') + '</div>';
+        buttons = s.single ? '<button class="yes" data-d="allow">Download</button><button class="no" data-d="deny">Don’t download</button>'
+          : `${s.more ? '<button data-d="more">Show me others</button>' : ''}<button class="no" data-d="deny">None of these</button><button data-d="reach" title="For this whole chat. You can take it back at any time.">Let Reach choose</button>`;
       } else body = `<div class="t">Use ${esc(s.tool)}?</div><pre>${esc(JSON.stringify(s.args, null, 2))}</pre>`;
       if (s.reason) body += `<p class="why">${esc(s.reason)}</p>`;
       body += buttons ? `<div class="btns">${buttons}</div>` : `<div class="btns"><button class="yes" data-d="allow">Allow</button>${p.canAlways ? '<button data-d="always" title="Only offered for commands that read and change nothing">Always allow this command in this chat</button>' : ''}<button class="no" data-d="deny">Don’t allow</button></div>`;
       card.innerHTML = body;
       card.addEventListener('click', async (e) => {
-        const b = e.target.closest('[data-d]'); if (!b) return;
+        const b = e.target.closest('[data-d]'); if (!b || Date.now() - moved < 400) return;   // the second half of a double click on the card that was here
         card.querySelectorAll('button').forEach((x) => { x.disabled = true; });
         await call('/rc/decide', { id: p.id, answer: b.dataset.d }).catch(() => {});
-        card.remove(); shown.delete(p.id);
+        card.remove(); shown.delete(p.id); moved = Date.now();
       });
-      dock.appendChild(card);
+      dock.insertBefore(card, dock.querySelector(':scope > .rc-card:not(.info)'));
     }
   }
 

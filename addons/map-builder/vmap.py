@@ -8,7 +8,8 @@ Valve Resource Format and Datamodel.NET (MIT, see THIRD-PARTY-NOTICES.md).
 
 mesh:   {"name", "verts": [(x,y,z)], "faces": [[vertex numbers, counter-clockwise seen from the visible side]],
          "mats": [material per face]}       positions in Hammer units, in the world
-entity: {"class", "origin": (x,y,z), "angles": (pitch,yaw,roll), "props": {name: text}, "meshes": [mesh]}
+        "tex" may hold {material: (units one repeat covers, x and y; pixels of the texture, x and y)}
+entity: {"class", "origin": (x,y,z), "angles": (pitch,yaw,roll), "scales": (x,y,z), "props": {name: text}, "meshes": [mesh]}
 """
 import math
 import uuid
@@ -18,6 +19,7 @@ DEFAULT_MATERIAL = "materials/dev/reflectivity_30.vmat"
 TRIGGER_MATERIAL = "materials/tools/toolstrigger.vmat"
 LIGHTMAP_MATERIAL = "materials/tools/toolslightmapres.vmat"
 TEXTURE_SCALE = 0.25
+SIZES = {"materials/dev/dev_measuregeneric01.vmat": (32.0, 32.0, 128.0, 128.0)}       # read from the game: units one repeat covers, pixels
 TEXTURE_SIZE = 512.0        # used for the first texture coordinates only; Hammer works them out again from the axes
 
 
@@ -204,7 +206,7 @@ def _data(size, *streams):
     return El("CDmePolygonMeshDataArray", ("size", "int", size), ("streams", "element_array", list(streams)))
 
 
-def mesh_data(verts, faces, mats, origin):
+def mesh_data(verts, faces, mats, origin, tex=None):
     to, face, nxt, first = half_edges(faces)
     edges = len(to)
     leaves = {}
@@ -213,6 +215,8 @@ def mesh_data(verts, faces, mats, origin):
     names = sorted(set(mats))
     normals = [normal([verts[v] for v in loop]) for loop in faces]
     axes = [texture_axes(n) for n in normals]
+    repeat = TEXTURE_SCALE * TEXTURE_SIZE
+    sizes = [(tex or {}).get(m) or SIZES.get(m) or (repeat, repeat, TEXTURE_SIZE, TEXTURE_SIZE) for m in mats]
     uv, nrm, tan = [], [], []
     for e in range(edges):
         f = face[e]
@@ -221,7 +225,7 @@ def mesh_data(verts, faces, mats, origin):
             continue
         u, v = axes[f]
         p = verts[to[e]]
-        uv.append((dot(p, u) / TEXTURE_SCALE / TEXTURE_SIZE, dot(p, v) / TEXTURE_SCALE / TEXTURE_SIZE))
+        uv.append((dot(p, u) / sizes[f][0], dot(p, v) / sizes[f][1]))
         nrm.append(normals[f])
         tan.append((*u, 1 if dot(cross(normals[f], u), v) > 0 else -1))
     zeros = [0] * len(faces)
@@ -246,7 +250,7 @@ def mesh_data(verts, faces, mats, origin):
             _stream("VertexPaintBlendParams", "vector4_array", 1, [(0, 0, 0, 0)] * edges, "", 1))),
         ("edgeData", "element", _data(edges // 2, _stream("flags", "int_array", 3, [0] * (edges // 2)))),
         ("faceData", "element", _data(
-            len(faces), _stream("textureScale", "vector2_array", 0, [(TEXTURE_SCALE, TEXTURE_SCALE)] * len(faces)),
+            len(faces), _stream("textureScale", "vector2_array", 0, [(w / x, h / y) for w, h, x, y in sizes]),
             _stream("textureAxisU", "vector4_array", 0, [(*u, 0) for u, _ in axes]),
             _stream("textureAxisV", "vector4_array", 0, [(*v, 0) for _, v in axes]),
             _stream("materialindex", "int_array", 8, [names.index(m) for m in mats]),
@@ -269,8 +273,8 @@ class Writer:
                 ("variableNames", "string_array", [])]
 
     @staticmethod
-    def _place(origin=(0, 0, 0), angles=(0, 0, 0)):
-        return [("origin", "vector3", origin), ("angles", "qangle", angles), ("scales", "vector3", (1, 1, 1)),
+    def _place(origin=(0, 0, 0), angles=(0, 0, 0), scales=(1, 1, 1)):
+        return [("origin", "vector3", origin), ("angles", "qangle", angles), ("scales", "vector3", scales),
                 ("transformLocked", "bool", False), ("force_hidden", "bool", False), ("editorOnly", "bool", False)]
 
     @staticmethod
@@ -287,7 +291,7 @@ class Writer:
         if split:
             self.notes.append(f"{mesh['name']}: not a clean surface, written as separate faces")
         origin = middle(verts)
-        names, data = mesh_data(verts, faces, mats, origin)
+        names, data = mesh_data(verts, faces, mats, origin, mesh.get("tex"))
         self.assets.update(names)
         return El("CMapMesh", *self._head(), ("cubeMapName", "string", ""), ("visexclude", "bool", False),
                   ("disablemerging", "bool", False), ("renderwithdynamic", "bool", False),
@@ -315,7 +319,7 @@ class Writer:
                 self.assets.add(str(v))
         return El("CMapEntity", *self._head(children), *self._plugs(), ("entity_properties", "element", El("EditGameClassProps", *props)),
                   ("hitNormal", "vector3", (0, 0, 1)), ("isProceduralEntity", "bool", False),
-                  *self._place(origin, ent.get("angles") or (0, 0, 0)))
+                  *self._place(origin, ent.get("angles") or (0, 0, 0), ent.get("scales") or (1, 1, 1)))
 
     def write(self, meshes, entities):
         """Returns the whole file as text."""

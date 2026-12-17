@@ -66,7 +66,7 @@ namespace ReachCode
             return s;
         }
 
-        HttpWebRequest Make(string method, string path, int timeoutMs)
+        internal HttpWebRequest Make(string method, string path, int timeoutMs)
         {
             var r = (HttpWebRequest)WebRequest.Create(Server + path);
             r.Method = method;

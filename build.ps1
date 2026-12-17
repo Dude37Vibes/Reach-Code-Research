@@ -70,6 +70,8 @@ try {
         $rel = $_.FullName.Substring($serverDir.Length + 1).Replace('\', '/')
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $_.FullName, $rel, 'Optimal')
     }
+    # the bake on the server runs the same script as the folder for another PC
+    [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, (Join-Path $root 'addons\map-builder\bake-lighting.ps1'), 'bake-lighting.ps1', 'Optimal')
     $e = $z.CreateEntry('VERSION'); $w = New-Object IO.StreamWriter($e.Open(), $utf8); $w.Write($Version); $w.Dispose()
 }
 finally { $z.Dispose() }

@@ -6,12 +6,14 @@
 #   reach-server.ps1 status          one line per part
 #   reach-server.ps1 setup-docker    download the research tools' pinned images and build the code sandbox
 #   reach-server.ps1 renew-docker    the same for the parts that this version of Reach changed (start runs it by itself)
+#   reach-server.ps1 bake            bake the lighting of the maps that the Reach App sent here (bake.ps1); the model is
+#                                    away meanwhile and comes back by itself
 #   reach-server.ps1 check-model     load the model once on a spare port, ask it one short question, stop it
 #                                    (prints MODEL OK when it answered); the installer runs this
 # Installed layout: <program>\versions\<x.y.z>\ holds this file and the rest of one Reach version; <program>\llama and
 # <program>\python are shared by all versions; <program>\reach-server.json (written by the installer) names the data
 # folder. Run from a source folder, the program folder is this folder and REACH_DATA names the data folder.
-param([Parameter(Position = 0)][ValidateSet('start', 'stop', 'status', 'setup-docker', 'renew-docker', 'check-model')][string]$Action = 'status', [switch]$Open)
+param([Parameter(Position = 0)][ValidateSet('start', 'stop', 'status', 'setup-docker', 'renew-docker', 'check-model', 'bake')][string]$Action = 'status', [switch]$Open)
 $ErrorActionPreference = 'Stop'
 $Ver = $PSScriptRoot
 $Home_ = if ((Split-Path -Leaf (Split-Path -Parent $Ver)) -eq 'versions') { Split-Path -Parent (Split-Path -Parent $Ver) } else { $Ver }
@@ -157,6 +159,20 @@ function Test-Url([string]$url, [int]$TimeoutSec = 3) {
         if ($_.Exception.Response) { return [int]$_.Exception.Response.StatusCode -lt 500 }; return $false }
 }
 
+# bake.ps1 holds this file open for as long as it runs; Windows releases it when that window ends, however it ends
+$BakeLock = Join-Path $Data 'downloads\map-bakes\bake.lock'
+function Test-Bake {
+    if (-not (Test-Path $BakeLock)) { return $false }
+    try { [IO.File]::Open($BakeLock, 'Open', 'Read', 'ReadWrite').Close(); return $false } catch { return $true }
+}
+function Wait-Bake {
+    if (-not (Test-Bake)) { return }
+    Write-Host "A map's lighting is being baked in another window, so the model is away. It is started again when that is done."
+    Write-Log 'the model waits for a bake'
+    while ((Test-Bake) -and -not (Test-Path $Flag)) { Start-Sleep 2 }
+    Start-Sleep 3              # the card's memory is given back a moment after the compiler ends
+}
+
 # ---------------------------------------------------------------- status
 if ($Action -eq 'status') {
     "program  $Home_"
@@ -237,6 +253,7 @@ function Start-Fitted([int]$port, [string]$mcpFile, [string]$logFile) {
     $margin = $want + 256          # the driver's own use on top of the estimate
     $tried = @()
     for ($try = 1; $try -le 4; $try++) {
+        Wait-Bake
         if (Test-Path $Flag) { return $null }
         $hw = Get-Hardware
         if ($hw.GpuIndex -ge 0) { $env:CUDA_DEVICE_ORDER = 'PCI_BUS_ID'; $env:CUDA_VISIBLE_DEVICES = "$($hw.GpuIndex)" }
@@ -418,6 +435,9 @@ if ($Action -eq 'check-model') {
     if ($ok) { exit 0 } else { exit 1 }
 }
 
+# ---------------------------------------------------------------- bake
+if ($Action -eq 'bake') { . (Join-Path $Ver 'bake.ps1'); exit $BakeCode }
+
 # ---------------------------------------------------------------- start
 # one launcher per data folder: the open lock file is released by Windows when this window ends, however it ends
 try { $Lock = [IO.File]::Open((Join-Path $RD 'launcher.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
@@ -436,6 +456,21 @@ if (-not $Python) { throw "Python is missing from $Home_\python. $Again" }
 
 Write-Host 'Preparing Reach''s private keys...'
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $App 'reach-keys.ps1') -Data $Data
+
+# the Start menu entry for baking maps is made here, beside "Stop Reach": updates don't make shortcuts
+try {
+    $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Reach Server'
+    $link = Join-Path $menu 'Bake map lighting (CS2).lnk'
+    if ((Test-Path "$menu\Stop Reach.lnk") -and -not (Test-Path $link)) {
+        $sh = New-Object -ComObject WScript.Shell
+        $l = $sh.CreateShortcut("$menu\Stop Reach.lnk")
+        if ($l.Arguments.EndsWith("`"$Home_\reach.ps1`" stop", [StringComparison]::OrdinalIgnoreCase)) {          # this copy of Reach's own
+            $to = $sh.CreateShortcut($link)
+            $to.TargetPath = $l.TargetPath; $to.Arguments = $l.Arguments -replace 'stop$', 'bake'; $to.IconLocation = $l.IconLocation
+            $to.Save()
+        }
+    }
+} catch { Write-Log "the Start menu entry for baking was not made: $_" }
 
 $env:REACH_HOME = $Home_; $env:REACH_DATA = $Data
 $env:REACH_GATEWAY_PORT = "$GatewayPort"; $env:REACH_UPSTREAM_PORT = "$ModelPort"
@@ -520,7 +555,8 @@ while (-not (Test-Path $Flag)) {
     Remove-Item $ModelPid -ErrorAction SilentlyContinue
     if (Test-Path $Flag) { break }
     $ran = [int]((Get-Date) - $t0).TotalSeconds
-    if ($ran -ge 60) { $quick = 0 } else { $quick++ }
+    $bake = Test-Bake
+    if ($ran -ge 60 -or $bake) { $quick = 0 } else { $quick++ }
     Write-Log "model server stopped $ran s after it was ready, code $($p.ExitCode) (quick stops: $quick)"
     if ($quick -ge 3) {
         Write-Host "The model server stopped 3 times within a minute of starting, so Reach is not retrying. Its last messages are above, and in $Log." -ForegroundColor Red
@@ -529,8 +565,8 @@ while (-not (Test-Path $Flag)) {
         Read-Host 'Press Enter to close'
         break
     }
-    Write-Host 'The model server stopped unexpectedly. Starting it again in 10 seconds...' -ForegroundColor Yellow
+    if (-not $bake) { Write-Host 'The model server stopped unexpectedly. Starting it again in 10 seconds...' -ForegroundColor Yellow }
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $App 'reach-cleanup.ps1') -Data $Data -LdrContainer $Ldr -KillOrphans -Containers
-    Start-Sleep 10
+    if (-not $bake) { Start-Sleep 10 }
 }
 Remove-Item $LauncherPid -ErrorAction SilentlyContinue
