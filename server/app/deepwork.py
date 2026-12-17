@@ -37,6 +37,8 @@ CLAIMS = 8                  # taken from one sub-question
 QUOTE, AROUND = 300, 1500   # characters
 MOST_TEXT = 24_000          # characters of one tool result that the model gets
 PAGE_BYTES, CHAT_BYTES = 2_000_000, 100_000_000
+RUNS = os.path.join(paths.DATA, "deepruns.json")       # the runs whose answer isn't in the chat yet: they outlive a restart
+WAIT = 90                   # seconds that a page may take to fetch a finished answer, or to say that it has read it
 FOLDER = "pages"            # in the chat's notebook folder: deleted with it; not searched, exported or backed up
 
 TOOLS = ("web_search", "page_fetch", "pdf_read", "archive_search", "archive_fulltext", "archive_item", "sources_search",
@@ -79,7 +81,8 @@ def form_html(user):
             + "".join(f'<option value="{v}"{" selected" if (v == "1") == s["on"] else ""}>{t}</option>' for v, t in
                       (("1", "checks every claim against the page it comes from"), ("0", "searches without these checks")))
             + f'</select></label> <label>Deep takes at most, in minutes <input type="number" name="deep_minutes" min="{LEAST_MINUTES}" '
-              f'max="{MOST_MINUTES}" value="{s["minutes"]}"></label>')
+              f'max="{MOST_MINUTES}" value="{s["minutes"]}"></label>'
+              '<p class="hint">A deep search goes on when you close its page; its answer then appears in the chat, with a notice.</p>')
 
 
 # ============================ the text of opened pages, per chat ============================
@@ -494,6 +497,11 @@ class Run:
         self.needs = self.wrong_if = ""
         self.answer, self.failed, self.stopped, self.left = None, False, None, lambda: ""
         self.ended, self.shapes = threading.Event(), True
+        # the page may go: the answer then goes into the stored chat (gateway.deliver_deep)
+        self.id, self.qid, self.seen = secrets.token_hex(6), None, False
+        self.attached, self.polled, self.ended_at = True, 0, None
+        self.delivery, self.given, self.unasked = None, 0, 0     # None, "giving" (a page is fetching it), "page" or "chat"
+        self.aside = False          # its answer couldn't be written into the chat: the loop leaves it, a page may still take it
         self.mark = secrets.token_hex(4)
         self.path = nbcore.nb_dir(user, chat)
         self.pages = Pages(self.path)
@@ -506,12 +514,27 @@ class Run:
 
     # ---------- start, stop, view
     def start(self, left):
-        """left(): "closed" when the connection to the user's page is gone, "asked" when a new question took this one's place, else ""."""
+        """left(): "asked" when a new question took this one's place, else "". (A closed page is no reason to end: since 1.9.0
+        the search goes on, and its answer is written into the chat.)"""
         self.left = left
         threading.Thread(target=self.run, daemon=True, name="deep-search").start()
 
     def stop(self, why="user"):
+        """why: "user" (Stop and show what was found: the answer says what was confirmed), "chat" (Stop in the chat, or the chat was
+        deleted: the confirmed claims go to the notebook only), "asked" (a new question in the chat: the same)."""
         self.stopped = self.stopped or why
+
+    def save(self):
+        """The run's entry in deepruns.json: after a restart its chat still gets what was confirmed, or the finished answer.
+        Never raises: a file in use for a moment mustn't end the search."""
+        try:
+            self._save()
+        except Exception as e:  # noqa: BLE001
+            self.log("deep search, deepruns.json:", type(e).__name__, e)
+
+    def _save(self):
+        keep(self.user, self.chat, {"run": self.id, "qid": self.qid, "seen": self.seen, "question": self.question[:12000], "begun": self.made, "answer": self.answer,
+                                    "failed": self.failed and not self.answer, "claims": [{"claim": c["claim"], "url": c["url"]} for c in self._good()][:40]})
 
     def over(self):
         if not self.stopped:
@@ -538,6 +561,7 @@ class Run:
 
     def run(self):
         mine = False
+        _alive.add(self)
         try:
             while not mine:
                 self._check()
@@ -549,9 +573,8 @@ class Run:
         except Stopped:
             if self.stopped == "user":
                 self.answer = self._plain("The deep search was stopped before its end. This is what had been checked by then.")
-            elif self.stopped == "closed" and self._good():     # nobody gets an answer now, but the work isn't lost
-                self._note("answer", self._plain("The deep search ended early because the page was closed (or the reply was stopped in the chat). "
-                                                 "This is what had been checked by then."))
+            elif self._good():     # stopped in the chat, or a new question took its place: nobody gets an answer, but the work isn't lost
+                self._note("answer", self._plain("The deep search was stopped in the chat before its end. This is what had been checked by then."))
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
             self.log("deep search:", type(e).__name__, str(e)[:200])
@@ -564,13 +587,24 @@ class Run:
                 _one.release()
             if self.dropped:
                 self._note("note", "Dropped in the deep search, not to be relied on: " + "; ".join(f"{c} ({WHY[w][0]})" for c, w in self.dropped)[:3000])
-            if self.answer:
-                self._note("answer", self.answer[:3000])
-            self.pages.kept.clear()
-            self.pages.here.clear()
-            self.had.clear()
-            self.pending, self.now = [], ""
-            self.ended.set()
+            try:
+                if self.answer:         # whole: if a new question comes before any page took it, this is where it stays (case B5)
+                    self._note("answer", self.answer[:40000])
+                self.pages.kept.clear()
+                self.pages.here.clear()
+                self.had.clear()
+                self.pending, self.now = [], ""
+                if self.stopped in ("chat", "asked"):
+                    try:
+                        forget(self.user, self.chat, self.id)
+                    except Exception as e:  # noqa: BLE001
+                        self.log("deep search, deepruns.json:", type(e).__name__, e)
+                else:
+                    self.save()
+            finally:
+                self.ended_at = time.time()
+                self.ended.set()
+                _alive.discard(self)
 
     def _note(self, section, text, url=None):
         try:
@@ -684,6 +718,8 @@ class Run:
         rest = re.search(r"([\w.-]+) asked Reach to slow down", text) if bad else None
         if rest:
             self.rested.add(rest.group(1))
+        if text.startswith("Not sent:") and ("no chat page was open" in text or "didn't answer the question about it in time" in text):
+            self.unasked += 1               # leak protection had a question, and nobody was there to answer it, or nobody did
         if name == "web_search" and re.search(r"these search engines refused to answer|these didn't answer:", text):
             self.silent += 1
         if page and not bad:
@@ -777,6 +813,7 @@ class Run:
                         "sure": "partly" if str(c.get("sure")).strip().lower().startswith("part") else "yes", "steps": {step}, "out": False})
         self.pending = sorted(self.pending + new, key=lambda c: c["sure"] != "yes")
         self._read(until)
+        self.save()
 
     def _read(self, until):
         """The reading check, a fresh request for each claim. What isn't reached stays for later."""
@@ -984,6 +1021,9 @@ class Run:
             out.append("**Not settled, the search ended first:**\n" + "\n".join("- " + q for q in todo))
         if self.silent:
             out.append(f"{self.silent} of {self.searches} searches came back empty because search engines refused or didn't answer, so there may be more than was found here.")
+        if self.unasked:
+            out.append(f"{self.unasked} searches weren't made because they held private text and nobody answered the question about it." if self.unasked != 1
+                       else "1 search wasn't made because it held private text and nobody answered the question about it.")
         if self.rested:
             out.append("Not read, because the site asked to slow down: " + ", ".join(sorted(self.rested)) + ".")
         count = {w: sum(1 for _, x in self.dropped if x == w) for w in WHY}
@@ -1034,26 +1074,142 @@ def events(text):
     yield b"data: [DONE]\n\n"
 
 
-def running(user):
-    """The chats of this account in which a deep search is at work."""
+OUT = threading.Lock()      # the one way out of a run's answer is decided under this lock: a page or the chat, never both
+
+
+def claim(run, how):
+    """how: "giving" (a page fetches the answer), "page" (a page has it). Returns the delivery afterwards: "chat" means the
+    answer was written into the chat already, and the page drops its own reply."""
+    with OUT:
+        if run.delivery not in ("page", "chat"):
+            run.delivery = how
+            if how == "giving":
+                run.given = time.time()
+            if how == "page":
+                try:
+                    forget(run.user, run.chat, run.id)
+                except Exception as e:  # noqa: BLE001
+                    run.log("deep search, deepruns.json:", type(e).__name__, e)
+        return run.delivery
+
+
+def _replaced(run):
+    """A new question in the chat took the place of this run's turn (case B5): a running one stops, and a finished one whose
+    answer no page took stays in the notebook only."""
+    if not run.ended.is_set():
+        run.stop("asked")
+        return
+    with OUT:
+        if run.delivery in (None, "giving"):
+            run.delivery = "page"
+            try:
+                forget(run.user, run.chat, run.id)
+            except Exception as e:  # noqa: BLE001
+                run.log("deep search, deepruns.json:", type(e).__name__, e)
+
+
+depth.REPLACED = _replaced
+
+
+_alive = set()              # runs at work, also one whose turn a new question has just replaced
+
+
+def runs():
     with depth._lock:
-        return {chat for (u, chat), t in depth._turns.items() if u == user and t.get("run") and not t["run"].ended.is_set()}
+        out = {id(t["run"]): t["run"] for t in depth._turns.values() if t.get("run")}
+    for r in list(_alive):
+        out.setdefault(id(r), r)
+    return list(out.values())
 
 
-def stop(user, chat):
+def open_run(r):
+    return not r.ended.is_set() or r.delivery in (None, "giving") and not r.aside and bool(r.answer or r.failed)
+
+
+def running(user):
+    """The chats of this account in which a deep search is at work, or whose answer isn't in the chat yet."""
+    return {r.chat for r in runs() if r.user == user and open_run(r)}
+
+
+def at_work(user):
+    """The chats of this account in which a deep search is at work now: there a new message would end it."""
+    return {r.chat for r in runs() if r.user == user and not r.ended.is_set()}
+
+
+def active():
+    """Something to wait for: an update or a backup doesn't start meanwhile."""
+    return any(open_run(r) for r in runs()) or bool(kept())
+
+
+def stop(user, chat, why="user"):
     run = (depth._turns.get((user, chat)) or {}).get("run")
     if not run or run.ended.is_set():
         return False
-    run.stop()
+    if not run.stopped:
+        run.log("deep search in", chat, ": stopped,", {"user": "Stop and show what was found", "chat": "Stop in the chat or the chat was deleted"}.get(why, why))
+    run.stop(why)
     return True
 
 
-def status(user, chat):
-    """What the page shows: depth.status, and for a deep search its plan."""
+# ---------- deepruns.json: what outlives a restart. Written whole under a temporary name (nbcore); a damaged file is set aside.
+_runs_lock = threading.Lock()
+
+
+def kept():
+    with _runs_lock:
+        d = nbcore.start_over(RUNS, {})
+    return d if isinstance(d, dict) else {}
+
+
+def keep(user, chat, entry):
+    with _runs_lock:
+        d = nbcore.start_over(RUNS, {})
+        d = d if isinstance(d, dict) else {}
+        d[user + "\n" + chat] = {"user": user, "chat": chat, **entry}
+        nbcore.write_json(RUNS, d)
+
+
+ASIDE = os.path.join(paths.DATA, "deepruns-aside.json")
+
+
+def set_aside(user, chat, run=None):
+    """An entry that couldn't be written in many tries: kept apart, so that it no longer holds up updates and backups."""
+    with _runs_lock:
+        d = nbcore.start_over(RUNS, {})
+        d = d if isinstance(d, dict) else {}
+        e = d.get(user + "\n" + chat)
+        if isinstance(e, dict) and (run is None or e.get("run") == run):
+            d.pop(user + "\n" + chat)
+            a = nbcore.start_over(ASIDE, {})
+            a = a if isinstance(a, dict) else {}
+            a[user + "\n" + chat] = e
+            nbcore.write_json(ASIDE, a)
+            nbcore.write_json(RUNS, d)
+
+
+def forget(user, chat=None, run=None):
+    """run: only that run's entry (a newer search in the same chat keeps its own). chat None: every entry of this account."""
+    with _runs_lock:
+        d = nbcore.start_over(RUNS, {})
+        d = d if isinstance(d, dict) else {}
+        gone = [k for k, e in d.items() if isinstance(e, dict) and e.get("user") == user and (chat is None or e.get("chat") == chat)
+                and (run is None or e.get("run") == run)]
+        for k in gone:
+            d.pop(k)
+        if gone:
+            nbcore.write_json(RUNS, d)
+
+
+def status(user, chat, asking=False):
+    """What the page shows: depth.status, and for a deep search its plan, and where its answer went.
+    asking: the page whose tool call broke off asks; only that holds up writing the answer into the chat."""
     t = depth._turns.get((user, chat)) or {}
     run = t.get("run")
-    if run and (run.answer or not run.ended.is_set()):
-        return {"depth": "deep", "why": t["why"], "busy": not run.ended.is_set() or t["model"] > 0, **run.view()}
+    if run and (run.answer or not run.ended.is_set() or run.failed and run.delivery in (None, "giving")):
+        if asking:
+            run.polled = time.time()
+        return {"depth": "deep", "why": t["why"], "busy": not run.ended.is_set() or t["model"] > 0, "run": run.id, "question": run.qid,
+                "ended": run.ended.is_set(), "delivered": run.delivery, **run.view()}
     s = depth.status(user, chat)
     if s.get("ask") and settings(user)["on"]:
         s["deep_minutes"] = settings(user)["minutes"]

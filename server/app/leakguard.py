@@ -282,6 +282,11 @@ def _all_keys(text):
             yield m.group(0)
 
 
+def all_keys(text):
+    """For the problem report: everything in the text that looks like a key or a password."""
+    return list(_all_keys(text))
+
+
 def _collect(st, text):
     """Notes the keys and passwords in a private text. One that stands in an address may go to the site of that address."""
     def keep(v, site=None):

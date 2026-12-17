@@ -13,7 +13,7 @@
 # Installed layout: <program>\versions\<x.y.z>\ holds this file and the rest of one Reach version; <program>\llama and
 # <program>\python are shared by all versions; <program>\reach-server.json (written by the installer) names the data
 # folder. Run from a source folder, the program folder is this folder and REACH_DATA names the data folder.
-param([Parameter(Position = 0)][ValidateSet('start', 'stop', 'status', 'setup-docker', 'renew-docker', 'check-model', 'bake')][string]$Action = 'status', [switch]$Open)
+param([Parameter(Position = 0)][ValidateSet('start', 'stop', 'status', 'setup-docker', 'renew-docker', 'check-model', 'bake', 'report')][string]$Action = 'status', [switch]$Open)
 $ErrorActionPreference = 'Stop'
 $Ver = $PSScriptRoot
 $Home_ = if ((Split-Path -Leaf (Split-Path -Parent $Ver)) -eq 'versions') { Split-Path -Parent (Split-Path -Parent $Ver) } else { $Ver }
@@ -435,6 +435,15 @@ if ($Action -eq 'check-model') {
     if ($ok) { exit 0 } else { exit 1 }
 }
 
+# ---------------------------------------------------------------- problem report
+if ($Action -eq 'report') {          # a file on the desktop; it also works when Reach doesn't start
+    $env:REACH_HOME = $Home_; $env:REACH_DATA = $Data
+    Write-Host 'Collecting what helps to find a fault. Nothing is sent anywhere.'
+    if ($Python) { & $Python -u -I (Join-Path $App 'report.py') } else { Write-Host "Python is missing from $Home_\python. $Again" -ForegroundColor Red }
+    if (-not [Console]::IsInputRedirected) { try { [void](Read-Host 'Press Enter to close') } catch {} }
+    exit $(if ($Python) { $LASTEXITCODE } else { 1 })
+}
+
 # ---------------------------------------------------------------- bake
 if ($Action -eq 'bake') { . (Join-Path $Ver 'bake.ps1'); exit $BakeCode }
 
@@ -457,20 +466,20 @@ if (-not $Python) { throw "Python is missing from $Home_\python. $Again" }
 Write-Host 'Preparing Reach''s private keys...'
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $App 'reach-keys.ps1') -Data $Data
 
-# the Start menu entry for baking maps is made here, beside "Stop Reach": updates don't make shortcuts
-try {
+# the Start menu entries for baking maps and for the problem report are made here, beside "Stop Reach": updates don't make shortcuts
+foreach ($entry in @('Bake map lighting (CS2)', 'bake'), @('Save a problem report', 'report')) { try {
     $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Reach Server'
-    $link = Join-Path $menu 'Bake map lighting (CS2).lnk'
+    $link = Join-Path $menu "$($entry[0]).lnk"
     if ((Test-Path "$menu\Stop Reach.lnk") -and -not (Test-Path $link)) {
         $sh = New-Object -ComObject WScript.Shell
         $l = $sh.CreateShortcut("$menu\Stop Reach.lnk")
         if ($l.Arguments.EndsWith("`"$Home_\reach.ps1`" stop", [StringComparison]::OrdinalIgnoreCase)) {          # this copy of Reach's own
             $to = $sh.CreateShortcut($link)
-            $to.TargetPath = $l.TargetPath; $to.Arguments = $l.Arguments -replace 'stop$', 'bake'; $to.IconLocation = $l.IconLocation
+            $to.TargetPath = $l.TargetPath; $to.Arguments = $l.Arguments -replace 'stop$', $entry[1]; $to.IconLocation = $l.IconLocation
             $to.Save()
         }
     }
-} catch { Write-Log "the Start menu entry for baking was not made: $_" }
+} catch { Write-Log "the Start menu entry '$($entry[0])' was not made: $_" } }
 
 $env:REACH_HOME = $Home_; $env:REACH_DATA = $Data
 $env:REACH_GATEWAY_PORT = "$GatewayPort"; $env:REACH_UPSTREAM_PORT = "$ModelPort"

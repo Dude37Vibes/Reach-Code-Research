@@ -229,6 +229,13 @@ namespace ReachCode
                         else if (act == "remove") Addons.Remove(id, App.Version);
                         return Response.JsonOf(Json.D("addons", Addons.Rows(App.Version)));
                     }
+                case "/rc/report": return Response.JsonOf(Report.Make());     // the page puts it into the problem report
+                case "/rc/notify":      // a notice of the chat page (a deep search finished, a task ran): also beside the clock
+                    {
+                        var t = Json.Str(b, "text", "").Trim();
+                        if (t.Length > 0) App.Tell(t.Length > 200 ? t.Substring(0, 200) + "..." : t);
+                        return Response.JsonOf(Json.D("ok", true));
+                    }
                 case "/rc/mode":
                     {
                         var m = Json.Str(b, "mode", "ask");

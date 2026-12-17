@@ -44,6 +44,11 @@ _DEEP = re.compile(r"\bthorough(?:ly)?\b|\bdeep(?:er|ly)?(?:,| and)? " + _WORK +
 _CODING = re.compile(r"\n\n\[Thorough is on for this message\..*?follow what the report says\.\]", re.S)
 
 
+def own_words(text):
+    """The message as the user wrote it."""
+    return _CODING.sub("", text or "")
+
+
 def wording(text):
     """quick or deep when the user's words say which, else None."""
     text = (text or "")[:4000]
@@ -82,15 +87,23 @@ def _talk(msgs, text_of):
     return "\n".join(out)
 
 
-def question(user, chat, msgs, text_of):
+REPLACED = lambda run: None     # set by deepwork: a new question took the place of a turn with a run
+
+
+def question(user, chat, msgs, text_of, qid=None):
     """Called for each request to the model. A request that ends with the user's message starts a new question; one
     that ends with a tool's answer is the same question going on (also after the conversation was summarized).
     answered() follows when the request is done."""
     last = msgs[-1] if msgs and isinstance(msgs[-1], dict) else {}
     if not chat:
         return None
+    replaced = None
     with _lock:
         old = _turns.get((user, chat))
+        run = (old or {}).get("run")
+        if last.get("role") == "user" and qid and old and old.get("qid") == qid and run and not run.ended.is_set():
+            old["model"] += 1           # the same message once more (a retry): its deep search goes on
+            return old
         if last.get("role") != "user":
             if old:
                 old["model"] += 1
@@ -107,13 +120,18 @@ def question(user, chat, msgs, text_of):
             return old
         if old:
             old["event"].set()
+        if old and old.get("run"):    # a new question (a retry of the running one returned above; summaries never come here)
+            replaced = old["run"]
         t = _turns[(user, chat)] = _new(text, text != whole)
         t["model"], t["n"] = 1, n
-        t["talk"] = _talk(msgs, text_of)
-        if len(_turns) > 500:
-            for k in sorted(_turns, key=lambda k: _turns[k]["start"])[:100]:
+        t["talk"], t["qid"] = _talk(msgs, text_of), qid
+        if len(_turns) > 500:           # never one whose deep search runs or whose answer isn't in the chat yet
+            for k in sorted((k for k, v in _turns.items() if not v.get("run") or v["run"].ended.is_set() and (v["run"].delivery in ("chat", "page") or not v["run"].answer)),
+                            key=lambda k: _turns[k]["start"])[:100]:
                 _turns.pop(k)
-        return t
+    if replaced:            # outside the lock: it may wait for a write into a chat, and every chat's request needs the lock
+        REPLACED(replaced)
+    return t
 
 
 def answered(t):

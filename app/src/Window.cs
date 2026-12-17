@@ -189,7 +189,7 @@ namespace ReachCode
         string BootScript()
         {
             var origin = App.Origin ?? "";
-            var info = Json.Write(Json.D("port", App.Svc.Port, "secret", App.ServiceSecret, "version", App.Version, "origin", origin));
+            var info = Json.Write(Json.D("port", App.Svc.Port, "secret", App.ServiceSecret, "version", App.Version, "origin", origin, "addons", Addons.Offers()));
             return "(function(){try{if(location.origin!==" + Json.Write(origin) + ")return;" +
                    "var I=" + info + ";Object.defineProperty(window,'__REACH_CODE',{value:Object.freeze(I),writable:false,configurable:false});" +
                    "var c=JSON.parse(localStorage.getItem('LlamaUi.config')||'{}');if(!c||typeof c!=='object')c={};" +

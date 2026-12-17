@@ -190,7 +190,7 @@
     pop.hidden = false; open = 'app';
     pop.innerHTML = `<h4>Reach App ${esc(u.version)}</h4><p>Updates: ${esc(said)}</p>
       <label>Update automatically <select data-u="mode"><option value="auto">yes</option><option value="ask">ask me first</option><option value="off">off</option></select></label>
-      <p><button data-u="check">Check now</button> ${u.state === 'ready' && u.mode === 'ask' ? '<button data-u="install">Install now</button>' : ''} <button data-u="close">Close</button></p>` + (!state || !state.thorough ? '' : `<h4>Thorough</h4><p><label><input type="checkbox" data-t="on"${state.thorough.on ? ' checked' : ''}> Offer Thorough for coding</label>
+      <p><button data-u="check">Check now</button> ${u.state === 'ready' && u.mode === 'ask' ? '<button data-u="install">Install now</button>' : ''} <button data-u="close">Close</button></p><p><button data-u="wrong">Something went wrong</button></p>` + (!state || !state.thorough ? '' : `<h4>Thorough</h4><p><label><input type="checkbox" data-t="on"${state.thorough.on ? ' checked' : ''}> Offer Thorough for coding</label>
       <label>Time limit <select data-t="minutes">${[...new Set([15, 30, 45, 60, 90, 120, state.thorough.minutes])].sort((a, z) => a - z).map((m) => `<option value="${m}"${m === state.thorough.minutes ? ' selected' : ''}>${m} minutes</option>`).join('')}</select></label></p>`) + (extra.length ? '<h4>Add-ons</h4>' : '') + extra.map((a) => `<div class="rc-addon"><b>${esc(a.name)}</b>: ${
         a.working ? 'installing…' : a.installed ? (a.active ? 'installed' : 'installed; quit Reach App (right-click its icon by the clock) and open it again to use it') : 'not installed'}
       ${a.description ? `<p>${esc(a.description)}</p><p>Needs: ${esc(a.needs)}</p>` : ''}${a.error ? `<p>Failed: ${esc(a.error)}</p>` : ''}${needs(a)}
@@ -201,7 +201,7 @@
     pop.querySelector('select').value = u.mode;
     pop.querySelector('select').onchange = (e) => appUpdates({ mode: e.target.value });
     pop.querySelectorAll('button[data-u]').forEach((b) => b.onclick = () => {
-      if (b.dataset.u === 'close') { pop.hidden = true; open = null; } else appUpdates({ [b.dataset.u]: true });
+      if (b.dataset.u === 'close' || b.dataset.u === 'wrong') { pop.hidden = true; open = null; if (b.dataset.u === 'wrong' && window.__reachReportProblem) window.__reachReportProblem(); } else appUpdates({ [b.dataset.u]: true });
     });
   }
 

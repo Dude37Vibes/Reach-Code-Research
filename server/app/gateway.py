@@ -13,6 +13,8 @@ import netguard  # noqa: E402
 import officeconv  # noqa: E402
 import paths  # noqa: E402
 import reach_backup  # noqa: E402  (nightly backup)
+import report
+import afterpage
 import reachdata  # noqa: E402
 import citecheck  # noqa: E402  (which of an answer's sources were really read)
 import pace  # noqa: E402
@@ -247,6 +249,7 @@ class Store:
 
 
 store = Store()
+afterpage.STORE = store
 
 
 def hash_pw(pw):
@@ -379,7 +382,8 @@ CODE_TOOLS_FROM_SERVER = ("sources_", "assets_", "web_", "page_", "pdf_", "archi
 # ============================ tool search ============================
 # The ~50 server tools take ~9,000 tokens of every request. The model gets a core set plus tools_search, which
 # loads the rest on demand: the tool result ends with "LOADED: a, b", and every later request of that chat
-# includes those tools (and any tool already called). The Reach App's own local tools are always sent.
+# includes those tools (and any tool already called). The Reach App's own local tools are always sent; those of its
+# add-ons come when a chat needs them (pick_addon_tools).
 CORE_TOOLS = {
     "chat": {"web_search", "web_quick_research", "page_fetch", "pdf_read", "image_view", "notebook_read", "notebook_add",
              "notebook_check_searched", "files_save", "files_read", "files_list", "code_run", "pages_save", "memory_add",
@@ -519,6 +523,68 @@ def trim_tools(obj, client):
         return False
     obj["tools"] = keep
     return True
+
+
+def addon_offers(header):
+    """What the Reach App says about its add-ons' tools (X-Reach-Addons), as far as it makes sense."""
+    try:
+        offers = json.loads(header) if header and len(header) < 20000 else []
+    except ValueError:
+        return []
+    out = []
+    for o in offers if isinstance(offers, list) else []:
+        if not isinstance(o, dict) or not re.fullmatch(r"[a-z0-9-]{1,40}", str(o.get("id"))):
+            continue
+        lists = {k: [x for x in o.get(k) or [] if isinstance(x, str) and x.strip()] if isinstance(o.get(k), list) else [] for k in ("tools", "first", "words")}
+        if lists["tools"] and set(lists["first"]) & set(lists["tools"]):
+            out.append({"id": o["id"], "note": str(o.get("note") or "")[:400], **lists})
+    return out
+
+
+def pick_addon_tools(obj, offers, user, chat):
+    """The tools of an add-on go along once this chat needs them: one of them was called, or the user wrote about its subject.
+    Until then only its first tool does. From then on they stay for this chat, also after a summary (kept in the notebook's
+    meta.json): a tool list that changes makes the model server read the whole chat again. Returns True when the request changed."""
+    tools, msgs = obj.get("tools"), [m for m in obj.get("messages") or [] if isinstance(m, dict)]
+    if not offers or not isinstance(tools, list):
+        return False
+    meta_path = os.path.join(nbcore.nb_dir(user, chat), "meta.json") if chat and re.fullmatch(r"[A-Za-z0-9-]{8,80}", chat) else None
+    kept = nbcore.glance(meta_path, {}).get("addon_tools") if meta_path else None
+    kept = set(kept) if isinstance(kept, list) else set()
+    called = {((c or {}).get("function") or {}).get("name") for m in msgs for c in m.get("tool_calls") or [] if isinstance(c, dict)}
+    words, new, out, changed = None, set(), {}, False
+    for o in offers:
+        if o["id"] in kept:
+            continue
+        if not called & set(o["tools"]):
+            if words is None:
+                words = "\n".join(depth.own_words(_text_of(m.get("content"))) for m in msgs if m.get("role") == "user")
+            if not any(re.search(r"(?<![A-Za-z0-9])" + re.escape(w.strip()) + r"(?![A-Za-z0-9])", words, re.I) for w in o["words"]):
+                out.update({n: o for n in o["tools"]})
+                continue
+        new.add(o["id"])
+    if new and meta_path:
+        try:
+            nbcore.ensure(os.path.dirname(meta_path), chat_name(user, chat), chat)
+            with nbcore._lock:
+                meta = nbcore.read_json(meta_path, {})
+                meta["addon_tools"] = sorted(set(meta.get("addon_tools") or []) | new)
+                nbcore.write_json(meta_path, meta)
+        except (OSError, ValueError) as e:      # the messages still say it
+            log("add-on tools:", type(e).__name__, e)
+    keep = []
+    for t in tools:
+        fn = (t or {}).get("function") or {}
+        o = out.get(fn.get("name"))
+        if o and fn["name"] not in o["first"]:
+            changed = True
+            continue
+        if o and o["note"] and fn["name"] == o["first"][0]:
+            t = {**t, "function": {**fn, "description": (fn.get("description") or "") + " " + o["note"]}}
+            changed = True
+        keep.append(t)
+    obj["tools"] = keep
+    return changed
 
 
 # ============================ jobs ============================
@@ -731,6 +797,121 @@ def _set_chat_answer(user, cid, ans, answer):
     store.q("update convs set data=?, last_modified=? where user=? and id=?", (json.dumps(data, ensure_ascii=False), float(ms), user, cid))
 
 
+# ---------- a deep search whose page went: its answer goes into the stored chat (cases: quality/CASES-1.9.0-deep.md)
+DEEP_FAILED = "The deep search couldn't be done, and nobody was there to go on by hand. Ask again, or ask for a quick search."
+DEEP_LOST = "The deep search was interrupted when Reach restarted. "
+
+
+def question_id(headers):
+    q = headers.get("X-Reach-Question") or ""
+    return q if re.fullmatch(r"[A-Za-z0-9-]{8,80}", q) else None
+
+
+def deep_text(user, chat, text, mine=()):
+    """The answer with the same source marks and footer that the page would show."""
+    try:
+        known = citecheck.Sources(nbcore.nb_dir(user, chat), [], _text_of)
+        known.read.update(dict(mine))
+        known.web = known.web or bool(mine)
+        return known.text(text, {}) + known.footer() if known.web else text
+    except Exception as e:  # noqa: BLE001
+        log("deep answer marks:", type(e).__name__, e)
+        return text
+
+
+DEEP_TRIES = {}            # user, chat -> (failed tries, next try): growing pauses, and after 10 the entry is set aside
+
+
+def deliver_deep(user, chat, entry, text):
+    """Writes it. True when the entry is done with (written, already there, or nowhere to go), "aside" when it couldn't be
+    written in 10 tries. Never raises."""
+    key = (user, chat, entry.get("run"))
+    tries, after = DEEP_TRIES.get(key, (0, 0))
+    if time.time() < after:
+        return False
+    try:
+        how = afterpage.write_reply(user, chat, entry.get("qid") or "", text, question=entry.get("question") or "", seen=bool(entry.get("seen")))
+    except Exception as e:  # noqa: BLE001
+        tries += 1
+        if tries >= 10:
+            log(f"deep answer for {user} in {chat} not written in {tries} tries, set aside in deepruns-aside.json:", type(e).__name__, e)
+            DEEP_TRIES.pop(key, None)
+            try:
+                deepwork.set_aside(user, chat, entry.get("run"))
+                reachdata.notice_add(user, f"A deep search finished in “{chat_name(user, chat) or 'a chat'}”, but its answer couldn't be written into the chat. "
+                                     "It is in the chat's notebook.", f"/#/chat/{chat}")
+            except Exception as e2:  # noqa: BLE001
+                log("deepruns.json:", type(e2).__name__, e2)
+            return "aside"
+        DEEP_TRIES[key] = (tries, time.time() + min(600, 5 * 2 ** tries))
+        return False
+    DEEP_TRIES.pop(key, None)
+    log("deep search answer for", user, "in", chat, ":", how)
+    try:
+        if how == "written":
+            reachdata.notice_add(user, f"A deep search finished: “{chat_name(user, chat) or 'a chat'}”. Its answer is in the chat.", f"/#/chat/{chat}")
+    except Exception as e:  # noqa: BLE001
+        log("deep answer notice:", type(e).__name__, e)
+    try:
+        deepwork.forget(user, chat, entry.get("run"))
+    except Exception as e:  # noqa: BLE001
+        log("deepruns.json:", type(e).__name__, e)
+    return True
+
+
+def deep_leftover(entry):
+    """The text for an entry whose run is gone (Reach restarted)."""
+    return entry.get("answer") or (DEEP_FAILED if entry.get("failed") else DEEP_LOST + (
+        "This is what had been confirmed by then:\n\n" + "\n".join(f"- {c['claim']} ({c['url']})" for c in entry.get("claims") or [])
+        if entry.get("claims") else "Nothing had been confirmed by then. Ask again."))
+
+
+def deliver_deep_loop():
+    """A finished run whose answer no page took is written into its chat: at once when the asking page is gone and hasn't
+    asked about it for 90 s; while it asks, not; when its call is still open, 90 s after the end; 90 s after a page began
+    to fetch it without saying it had read it.
+    An entry whose run is gone (a restart) is written as it stands. Nothing here ends the loop."""
+    while True:
+        try:
+            now, live = time.time(), set()
+            for run in deepwork.runs():
+                try:
+                    live.add((run.user, run.chat))
+                    with deepwork.OUT:          # the one way out: a page's claim waits for this write, and then sees "chat"
+                        if not run.ended.is_set() or run.delivery in ("page", "chat") or run.aside or not (run.answer or run.failed):
+                            continue
+                        if run.delivery == "giving" and now - run.given < deepwork.WAIT:
+                            continue
+                        if run.delivery is None and now - run.polled < deepwork.WAIT:
+                            continue            # the page whose call broke off is asking: it takes the answer itself
+                        if run.delivery is None and run.attached and now - run.ended_at < deepwork.WAIT:
+                            continue
+                        text = deep_text(run.user, run.chat, run.answer, run.pages.mine.items()) if run.answer else DEEP_FAILED
+                        done = deliver_deep(run.user, run.chat, {"run": run.id, "qid": run.qid, "question": run.question, "seen": run.seen}, text)
+                        if done == "aside":
+                            run.aside = True    # in no chat: a page may still take it
+                        elif done:
+                            run.delivery = "chat"
+                except Exception as e:  # noqa: BLE001
+                    log("deep answer:", type(e).__name__, e)
+            for key, entry in deepwork.kept().items():
+                try:
+                    if not isinstance(entry, dict) or (entry["user"], entry["chat"]) in live:
+                        continue
+                    # asked again right before: a run may have begun in this chat since the pass began
+                    if any(r.user == entry["user"] and r.chat == entry["chat"] for r in deepwork.runs()):
+                        continue
+                    now_e = deepwork.kept().get(key)
+                    if not isinstance(now_e, dict) or now_e.get("run") != entry.get("run") or now_e.get("begun") != entry.get("begun"):
+                        continue
+                    deliver_deep(entry["user"], entry["chat"], entry, deep_leftover(entry))
+                except Exception as e:  # noqa: BLE001
+                    log("deep answer from before a restart:", type(e).__name__, e)
+        except Exception as e:  # noqa: BLE001
+            log("deep answers:", type(e).__name__, e)
+        time.sleep(2)
+
+
 def run_scheduled_chat(user, task, cid):
     raw_cfg = nbcore.read_json(WEBUI_CONFIG, {})
     cfg = raw_cfg.get("ui_settings", raw_cfg)
@@ -917,7 +1098,7 @@ class ModelUse:
             BUSY.pop(self.key, None)
 
 
-def busy_status(token, client):
+def busy_status(token, client, user=None):
     """What this browser or app is waiting for, if anything."""
     with BUSY_LOCK:
         uses = list(BUSY.values())
@@ -1764,6 +1945,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.notebook(user, path[len("/reach/notebook/"):], query)
         if path.startswith("/reach/jobs"):
             return self.jobs_page(user, path, query)
+        if path == "/reach/report":      # for when the chat page itself doesn't load
+            return self.send_html(page("Something went wrong", report.page_body(), user))
         if path == "/reach/code":
             return self.code_page(user, path, query)
         if path == "/reach/pages" or path.startswith("/reach/pages/"):
@@ -2203,6 +2386,30 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         name = reachdata.proj_add_file(user, pid, (query.get("name") or [""])[0], self.body(), officeconv.to_markdown)
         return self.send_json({"ok": True, "name": name})
 
+    # ---------- the problem report (report.py): made here, saved by the user's own browser, sent nowhere ----------
+    def problem_report(self, user, save):
+        if urllib.parse.urlsplit(self.headers.get("Origin") or "").netloc.lower() != (self.headers.get("Host") or "-").lower():
+            return self.send_json({"error": "not from Reach's own page"}, 403)
+        if int(self.headers.get("Content-Length") or 0) > 4 * report.MOST_ALL:
+            return self.send_json({"error": "too big"}, 413)
+        try:
+            obj = json.loads(self.body() or b"{}")
+            if save:
+                data = report.package([(str(f["name"]), str(f["text"])) for f in obj["files"]])
+                return self.send_bytes(200, data, "application/zip", {"Content-Disposition": f'attachment; filename="{report.file_name()}"'})
+            chat = obj.get("chat")
+            row = store.q("select data from convs where user=? and id=?", (user, str(chat)), one=True) if chat else None
+            cfg = store.q("select data from blobs where user=? and kind='config'", (user,), one=True)
+            cfg = json.loads(cfg[0]) if cfg else None
+            cfg = json.loads(cfg) if isinstance(cfg, str) else cfg
+            files = report.collect(user, bool(store.q("select admin from users where name=?", (user,), one=True)[0]), obj.get("what"), json.loads(row[0]) if row else None, cfg,
+                                   {"web search": depth.default(user), "deep search": deepwork.settings(user), "asks before private text goes out": leakguard.is_on(user)},
+                                   obj.get("errors"), obj.get("app"))
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            log("problem report:", type(e).__name__, e)
+            return self.send_json({"error": "Reach couldn't put the report together."}, 400)
+        return self.send_json({"chat": bool(row), "files": [{"name": n, "text": t, "about": report.ABOUT[n]} for n, t in files]})
+
     # ---------- what the model is told about this account and chat ----------
     def chat_context(self, user, chat, client="chat", first_text=None):
         """Project instructions, memory and skills added to a chat's system message (the Reach App: skills only)."""
@@ -2255,6 +2462,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         # a chat gets the full tool list from its first request and it never changes, so loading a tool no
         # longer makes the model server re-read the whole chat; the Reach App keeps the trimmed list
         trimmed = trim_tools(obj, client) if client != "chat" else prepare_chat_tools(obj)
+        trimmed = pick_addon_tools(obj, addon_offers(self.headers.get("X-Reach-Addons")), user, chat) or trimmed
         trimmed = block_page_tool_results(obj) or trimmed
         if client == "chat":     # the Reach App's helpers send one task at a time and keep their own reasoning
             trimmed = chatcontext.trim_reasoning(msgs, wants_summary(msgs)) or trimmed
@@ -2356,9 +2564,21 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 except ValueError:
                     obj = {}
                 if obj.get("stop"):
-                    return self.send_json({"ok": deepwork.stop(user, chat)})
+                    return self.send_json({"ok": deepwork.stop(user, chat, "chat" if obj.get("why") == "chat" else "user")})
+                if obj.get("took"):         # the page has read the whole answer: it saves it itself
+                    run = (depth._turns.get((user, chat)) or {}).get("run")
+                    if not run or run.id != obj["took"]:
+                        return self.send_json({"ok": False})
+                    return self.send_json({"ok": True, "delivered": deepwork.claim(run, "page")})
                 return self.send_json({"ok": depth.choose(user, chat, obj.get("depth"), bool(obj.get("remember")))})
-            return self.send_json(deepwork.status(user, chat))
+            if (query.get("result") or [""])[0]:        # a page whose tool call broke off goes on with the result
+                run = (depth._turns.get((user, chat)) or {}).get("run")
+                if not run or not run.ended.is_set():
+                    return self.send_json({"result": None})
+                if run.failed and deepwork.claim(run, "page") == "page":     # the model goes on by itself in that page
+                    return self.send_json({"result": run.result()})
+                return self.send_json({"result": run.result()} if run.delivery != "chat" else {"result": None, "delivered": "chat"})
+            return self.send_json(deepwork.status(user, chat, bool((query.get("asking") or [""])[0])))
         if sub == "leak":   # a call that waits because it holds private text: the card and the click
             if self.command == "POST":
                 if urllib.parse.urlsplit(self.headers.get("Origin") or "").netloc.lower() != (self.headers.get("Host") or "-").lower():
@@ -2370,6 +2590,8 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 return self.send_json({"ok": isinstance(obj, dict) and leakguard.answer(user, obj.get("id"), obj.get("send"))})
             waiting = leakguard.pending(user, (query.get("have") or [""])[0].split(","))
             return self.send_json({"pending": [{**p, "name": chat_name(user, p["chat"]) if p["chat"] else None} for p in waiting]})
+        if sub in ("report", "report/save") and self.command == "POST":
+            return self.problem_report(user, sub.endswith("/save"))
         if sub == "me":
             return self.send_json({"user": user})
         if sub == "convert" and self.command == "POST":
@@ -2399,7 +2621,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             convs = {cid: lm for cid, lm in store.q("select id, last_modified from convs where user=?", (user,))}
             revs = {k: r for k, r in store.q("select kind, rev from blobs where user=?", (user,))}
             deleted = [d for (d,) in store.q("select id from deleted where user=?", (user,))]
-            return self.send_json({"convs": convs, "revs": revs, "deleted": deleted})
+            return self.send_json({"convs": convs, "revs": revs, "deleted": deleted, "deep": sorted(deepwork.at_work(user))})
         if sub == "sync/conv":
             cid = (query.get("id") or [""])[0]
             if self.command == "GET":
@@ -2435,6 +2657,8 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                         return self.send_json({"error": "a newer version is in the account", "lm": have[0]}, 409)
                     store.q("delete from convs where user=? and id=?", (user, cid))
                     store.q("insert or replace into deleted values(?,?,?)", (user, cid, time.time()))
+                deepwork.stop(user, cid, "chat")        # nobody can get its answer any more
+                deepwork.forget(user, cid)
                 return self.send_json({"ok": True})
         if sub.startswith("sync/blob/"):
             kind = sub[len("sync/blob/"):]
@@ -2475,7 +2699,13 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                 return self.send_json({"ok": True})
             return self.send_json({"notices": reachdata.notices(user)[-5:]})
         if sub == "busy":
-            return self.send_json(busy_status(self.session_token(), (query.get("client") or ["chat"])[0]))
+            s = busy_status(self.session_token(), (query.get("client") or ["chat"])[0], user)
+            if s.get("using") == f"a deep search ({user})":         # the one at work is this account's: which chat, and a Stop
+                mine = [r for r in deepwork.runs() if r.user == user and r.begun and not r.ended.is_set()]
+                if mine:
+                    s["using"] = f"a deep search in “{getattr(mine[0], 'label', 'a chat')}”"
+                    s["deep_chat"] = mine[0].chat
+            return self.send_json(s)
         if sub.startswith("code/"):
             return self.code_api(user, sub[len("code/"):], query)
         if sub == "bakes" or sub.startswith("bakes/"):
@@ -2820,12 +3050,22 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                         turn_seen(user, chat, msgs)
                     if client == "chat":
                         leakguard.note(user, chat, msgs)
-                        self._asked = depth.question(user, chat, msgs, _text_of)
+                        self._asked = depth.question(user, chat, msgs, _text_of, question_id(self.headers))
                         if not summary:
                             save_user_message(user, chat, msgs)
                             self._check_ctx = (user, chat, msgs)
                 except (ValueError, OSError) as e:
                     log("answer checks:", e)
+        run = (self._asked or {}).get("run") if self._check_ctx else None
+        if run and run.ended.is_set() and run.failed:
+            deepwork.claim(run, "page")
+        if run and not run.ended.is_set() and (self._check_ctx[2] or [{}])[-1].get("role") != "user":
+            gone = client_gone(self.connection)     # the page asks the model to go on (a tool call failed): it gets the run's answer
+            while not run.ended.wait(1):
+                if gone():
+                    depth.answered(self._asked)
+                    self.close_connection = True
+                    return
         done = deepwork.answer_for(self._asked, self._check_ctx[2]) if self._asked and self._check_ctx else None
         if done:        # a deep search has written the answer to this question
             try:
@@ -2872,7 +3112,15 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             return True
         remember(TAINT, (user, chat), True)
         left = client_gone(self.connection)
-        run.start(lambda: "asked" if not depth.current(user, chat, t) else "closed" if left() else "")
+        run.qid = t.get("qid") or question_id(self.headers)
+        run.label = chat_name(user, chat) or "a new chat"
+        try:
+            row = store.q("select data from convs where user=? and id=?", (user, chat), one=True)
+            run.seen = bool(run.qid and row and any(isinstance(m, dict) and m.get("id") == run.qid for m in json.loads(row[0]).get("messages") or []))
+        except ValueError:
+            pass
+        run.save()
+        run.start(lambda: "asked" if not depth.current(user, chat, t) else "")       # a closed page doesn't end it: its answer goes into the chat
         # A space now and then in front of the answer: nothing on the way takes the connection for a dead one, and a closed page shows.
         self.send_response(200)
         for k, v in (("Content-Type", "application/json; charset=utf-8"), ("Cache-Control", "no-store"), ("Transfer-Encoding", "chunked")):
@@ -2881,14 +3129,19 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             self.end_headers()
             beat = time.time()
             while not run.ended.wait(1):
+                if left():
+                    raise OSError("the page went")
                 if time.time() - beat > 20:
                     beat = time.time()
                     self.chunk(b" ")
             self.chunk(json.dumps({"plain_text_response": run.result()}).encode("utf-8"))
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
-        except OSError:                 # the page was closed
-            run.stop("closed")
+            if run.failed:              # the page has it, and its model goes on by itself: nothing to write into the chat
+                deepwork.claim(run, "page")
+        except OSError:                 # the page went (closed, asleep, or no network): the run goes on, deliver_deep takes its answer
+            run.attached = False
+            log("deep search in", chat, ": its page went" + (" after its Stop" if run.stopped else ", the search goes on"))
             self.close_connection = True
         return True
 
@@ -2899,13 +3152,20 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
     def give_answer(self, text, stream):
         """The answer of a deep search, in place of one from the model, with the checks and marks that any answer gets."""
         user, chat, msgs = self._check_ctx
+        run = self._asked["run"]
+        if deepwork.claim(run, "giving") == "chat":         # written into the chat meanwhile: the page drops its reply and shows that one
+            self.send_response(200)
+            for k, v in (("Content-Type", "text/event-stream"), ("Cache-Control", "no-store"), ("X-Reach-Deep-Written", "1"), ("Content-Length", "0")):
+                self.send_header(k, v)
+            self.end_headers()
+            return
         known = citecheck.Sources(nbcore.nb_dir(user, chat), msgs, _text_of)
-        mine = self._asked["run"].pages.mine        # also the pages that aren't in the chat's log, as their address held private text
+        mine = run.pages.mine        # also the pages that aren't in the chat's log, as their address held private text
         known.read.update(mine)
         known.web = known.web or bool(mine)
         if stream:
             self.send_response(200)
-            for k, v in (("Content-Type", "text/event-stream"), ("Cache-Control", "no-store"), ("Transfer-Encoding", "chunked")):
+            for k, v in (("Content-Type", "text/event-stream"), ("Cache-Control", "no-store"), ("Transfer-Encoding", "chunked"), ("X-Reach-Deep-Answer", run.id)):
                 self.send_header(k, v)
             self.end_headers()
             marks = citecheck.Stream(known, log) if known.web else None
@@ -2934,6 +3194,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         data = re.sub(r"<head([^>]*)>", lambda m: m.group(0) + boot, data, count=1)
         data = re.sub(r'<link[^>]+rel="(?:icon|apple-touch-icon)"[^>]*>', "", data)
         inject = (ICON_LINKS + '<link rel="stylesheet" href="/reach/static/reach.css">'
+                  '<script src="/reach/static/reach-report.js"></script>'       # first: it notes the page's errors
                   '<script src="/reach/static/reach-leak.js"></script>'
                   '<script src="/reach/static/reach.js"></script>'
                   '<script src="/reach/static/reach-code.js"></script>')
@@ -2985,7 +3246,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             if "reach-signout=1" in url.query:      # the page that signs out comes from there
                 return self.redirect("/reach/logout")
             return self.send_html(page("Reach is starting", "<p>" + ("A map's lighting is being baked on this PC, so the model is away. It comes back by itself when that is done."
-                                  if bakes.running() else "The model is still loading (or stopped). Wait a moment and refresh.") + "</p>"), 502)
+                                  if bakes.running() else "The model is still loading (or stopped). Wait a moment and refresh.") + '</p><p>It stays like this? <a href="/reach/report">Something went wrong</a></p>'), 502)
         ctype = r.getheader("Content-Type", "")
         is_index = self.command == "GET" and "text/html" in ctype and url.path in ("/", "/index.html")
 
@@ -3175,11 +3436,12 @@ def main():
                      daemon=True, name="meaning").start()
     threading.Thread(target=slot_watchdog, daemon=True, name="slot-watchdog").start()   # hang fix: logging only
     threading.Thread(target=page_self_test_loop, daemon=True, name="page-self-test").start()
-    threading.Thread(target=reach_backup.loop, args=(lambda: not BUSY and running_job() is None and not SCHED_RUNNING
+    threading.Thread(target=deliver_deep_loop, daemon=True, name="deep-answers").start()
+    threading.Thread(target=reach_backup.loop, args=(lambda: not BUSY and running_job() is None and not SCHED_RUNNING and not deepwork.active()
 , log), daemon=True, name="backup").start()
     if os.environ.get("REACH_NO_SCHEDULER") != "1":   # test copies never update themselves
         threading.Thread(target=updater.loop, args=(lambda quiet: time.time() - ACTIVITY[0] >= quiet and not BUSY and not WORKING and not bakes.running()
-                                                    and running_job() is None and not SCHED_RUNNING, log),
+                                                    and running_job() is None and not deepwork.active() and not SCHED_RUNNING, log),
                          daemon=True, name="updater").start()
     srv.serve_forever()
 

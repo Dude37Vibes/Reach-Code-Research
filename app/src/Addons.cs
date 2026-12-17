@@ -51,6 +51,23 @@ namespace ReachCode
             return list;
         }
 
+        /// <summary>For the chat page: the installed add-ons whose tools needn't all be sent with every message (addon.json's
+        /// "offer"): which tool is always there, what is added to its description, and the words that bring the others.</summary>
+        public static List<object> Offers()
+        {
+            var list = new List<object>();
+            foreach (var id in active)
+                try
+                {
+                    var offer = Json.Sub(Json.Read(File.ReadAllText(Path.Combine(Folder(id), "addon.json"))) as Dictionary<string, object>, "offer");
+                    if (offer == null) continue;
+                    list.Add(Json.D("id", id, "tools", id == CodeNav.Id ? CodeNav.ToolNames : MapBuilder.ToolNames,
+                        "first", Json.Arr(offer, "first"), "note", Json.Str(offer, "note", ""), "words", Json.Arr(offer, "words")));
+                }
+                catch (Exception e) { Log.W("add-on " + id + ": " + e.Message); }
+            return list;
+        }
+
         /// <summary>Called with each release that was read. Only the running version's own release counts: after an update its
         /// add-ons are offered, and one that is installed gets that release's files when updates are automatic.</summary>
         public static void FromRelease(ReachShared.Release.Info rel, string version, bool auto)

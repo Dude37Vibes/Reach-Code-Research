@@ -136,7 +136,8 @@ a.reach-cite { display: inline-flex; align-items: center; justify-content: cente
   color: #fff !important; background: #0A84FF; box-shadow: none; }
 a.reach-cite:hover { background: #409CFF; }
 /* notices from scheduled tasks */
-#reach-notices { position: fixed; right: 16px; bottom: 16px; z-index: 2147483000; display: grid; gap: 8px; max-width: min(420px, 92vw); }
+/* top right, under the account menu (which opens over them): at the bottom right they covered the chat's Send and Stop buttons */
+#reach-notices { position: fixed; right: 16px; top: 52px; z-index: 59; display: grid; gap: 8px; max-width: min(420px, 92vw); }
 .reach-notice { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 16px; font-size: 14px; color: #F5F5F7;
   background: #1C1C1E; border: 1px solid rgba(255, 255, 255, .08); box-shadow: 0 12px 32px rgba(0, 0, 0, .55); }
 .reach-notice .t { flex: 1; }
@@ -184,3 +185,13 @@ body:has(#reach-depth[data-kind="ask"]) #rc-info { display: none !important; }
 #reach-depth button.stop { display: block; margin-top: 8px; padding: 5px 10px; }
 #reach-depth button.stop[hidden] { display: none; }
 :is(#reach-proj-dlg, .reach-dlg) button.del { color: #FF6961; }
+
+/* the problem report */
+#reach-report-dlg .box { width: min(560px, 94vw); box-sizing: border-box; }
+#reach-report-dlg .reach-report-what { display: block; }
+#reach-report-dlg textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 6px; padding: 8px 10px; border-radius: 10px; border: 1px solid rgba(255,255,255,.18); background: #2C2C2E; color: #F5F5F7; font: inherit; resize: vertical; }
+#reach-report-dlg .reach-report-err { color: #FF9F97; margin: 8px 0 0; }
+#reach-report-dlg .reach-report-err:empty { display: none; }
+#reach-report-dlg .reach-report-row { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; padding: 4px 0; }
+#reach-report-dlg .reach-report-row small { color: #98989D; }
+#reach-report-dlg pre { max-height: 40vh; overflow: auto; margin: 4px 0 10px; padding: 10px; border-radius: 10px; background: #111113; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
