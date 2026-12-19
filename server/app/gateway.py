@@ -1332,9 +1332,37 @@ TURN_CALLS = {}      # (user, chat) -> {"turn": number of user messages, "counts
 REPEAT_TOOLS = set(SEARCH_TOOLS) | {"page_fetch", "pdf_read"}     # the same call gives the same result; a click, a file list or a program needn't
 REPEAT_NOTE = ("Not run: this exact call (same tool, same inputs) was already made twice in this turn. "
                "Use the earlier results, or try something different.")
-SAVE_TOOLS = {"memory_add", "memory_update", "files_save", "pages_save", "notebook_add"}
-SAVE_CLAIM = re.compile(r"\b(saved|i'?ll remember|i will remember|remembered|noted|stored|from now on|going forward|"
-                        r"written (it |this )?to|wrote (it|this) to|added (it|this|that) to (your|the|my) (memory|notebook|files))\b", re.I)
+# Every tool whose call stores something for the user: the server's, the map builder's and the Reach App's.
+SAVE_TOOLS = {"memory_add", "memory_update", "memory_delete", "notebook_add", "notebook_update", "notebook_remove",
+              "notebook_continue_from", "files_save", "pages_save", "code_run", "jobs_start", "jobs_watch",
+              "map_start", "map_run", "map_plan", "map_versions", "map_assets", "map_export", "map_compile", "map_play",
+              "write_file", "edit_file", "run_command", "todo_write"}
+# Only the answer's own claim that the assistant saved or will remember something; ordinary prose ("the article noted",
+# "data is stored in") is not one. Patterns stop at the end of a sentence.
+_PLACE = r"(?:memory|notebook|notes|files?|project(?:\s+(?:folder|files))?)\b(?!\s+(?:below|above))"
+# "noted that" or "note it" is a claim only when no clause follows ("I've noted that the study was small" is prose)
+_DONE = (r"(?=\s*(?:[.!?,;:]|$)|\s+(?:down|for\s+(?:you|later|next time|future)|in\s+(?:your|the|my)\s+(?:memory|notebook|notes|files)"
+         r"|and|too|as well)\b)")
+SAVE_CLAIM = re.compile("|".join((
+    r"\bI(?:'ve| have|'ll| will| just| also| now| already)*\s+(?:saved|stored|noted|recorded|added|written|wrote|put|kept)\b"
+    r"[^.!?\n]{0,80}?\b(?:to|in|into|under)\s+(?:(?:your|the|my|this|this chat's)\s+)?(?:chat's\s+)?" + _PLACE,
+    r"\bI(?:'ve| have)\s+(?:made a note\b|noted your\b|remembered your\b|saved (?:that|this|it|your)\b|(?:noted|remembered) (?:that|this|it)" + _DONE + ")",
+    r"\bI(?:'ll| will)\s+(?:remember\b|keep (?:that|this|it) in mind\b|note (?:that|this|it)" + _DONE + ")",
+    r"\bI\s+(?:just\s+|also\s+|already\s+)?saved (?:that|this|it|them|your)\b",      # "I saved it." without a place
+    r"\b(?:saved|stored|added|written|recorded|noted)\s+(?:(?:it|this|that|them)\s+)?(?:to|in|into)\s+(?:your|the|my|this chat's)\s+"
+    r"(?:memory|notebook|files|project files)\b",
+    r"\b(?:is|are|was|were|has been|have been)\s+(?:now\s+)?saved\s+(?:to|in|as)\s+(?:your|the|this chat's)\s+(?:memory|notebook|files)\b",
+    r"\b(?:from now on|going forward),?\s+I(?:'ll| will)\b",
+    r"\bI(?:'ll| will)\b[^.!?\n]{0,60}\b(?:from now on|going forward)(?=\s*(?:[.!,;]|$))")), re.I | re.M)      # at the end of the sentence
+
+
+def save_claim(answer):
+    """True when the answer itself says the assistant saved or will remember something. Code and quoted lines are left
+    out: what a page or a file says isn't the assistant's claim."""
+    t = re.sub(r"(?s)```.*?(```|$)|~~~.*?(~~~|$)", " ", (answer or "").replace("\u2019", "'"))
+    t = re.sub(r"`[^`\n]*`", " ", t)
+    t = "\n".join(l for l in t.split("\n") if not l.lstrip().startswith(">"))
+    return bool(SAVE_CLAIM.search(t))
 URL_IN_TEXT = re.compile(r"https?://[^\s)\]>\"'`]+", re.I)
 # Firm source mark: the answer names or links a source, or says it checked something, and
 # nothing in this reply could have given it (no tool ran, no tool result or pasted material in the chat).
@@ -1535,7 +1563,7 @@ def answer_marks(user, chat, msgs, answer, calls_now, opened_too=()):
     if planted:
         marks.append({"kind": "planted", "text": "Content fetched for this answer contained instructions addressed to the "
                                                  "assistant; they were not followed. Found in: " + ", ".join(planted[:3])})
-    if SAVE_CLAIM.search(answer):
+    if save_claim(answer):
         names = set(calls_now)
         for m in _this_reply(msgs):
             for c in m.get("tool_calls") or []:
@@ -2711,8 +2739,10 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             if not re.fullmatch(r"[A-Za-z0-9-]{8,80}", chat):
                 return self.send_json({"marks": []})
             meta = nbcore.read_json(os.path.join(nbcore.nb_dir(user, chat), "meta.json"), {})
+            # a "save" mark made by the old, broader check is left out when its answer doesn't claim a save by today's check
             return self.send_json({"marks": [{"kind": m["kind"], "text": m["text"], "time": m["time"], "at": m["at"]} for m in meta.get("marks", [])
-                                             if (m.get("at") or 0) > time.time() - 3600][-10:]})
+                                             if (m.get("at") or 0) > time.time() - 3600
+                                             and (m.get("kind") != "save" or "answer" not in m or save_claim(m["answer"]))][-10:]})
         if sub == "memory/resolve" and self.command == "POST":
             obj = json.loads(self.body() or b"{}")
             try:
@@ -3086,6 +3116,10 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                     if not summary:
                         turn_seen(user, chat, msgs)
                     if client == "chat":
+                        if summary:     # how often the page still has to summarise a chat
+                            n = oldresults.last_count(user, chat)
+                            log("the chat page asks for a summary: chat", chat, "of", user + ";",
+                                f"the last count {n} of {CTX_LIMIT} tokens" if n else "no count")
                         leakguard.note(user, chat, msgs)
                         self._asked = depth.question(user, chat, msgs, _text_of, question_id(self.headers))
                         if not summary:

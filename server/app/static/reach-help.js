@@ -169,6 +169,7 @@
         watch = new MutationObserver(look);
         watch.observe(box.closest('form') || document.body, { childList: true, characterData: true, subtree: true });
         addEventListener('pagehide', look);
+        look();                                         // seen at once: the user may take it out before the next change
       } else if (++tries > 80) end();                  // no box in 20 seconds
     }, 250);
   }

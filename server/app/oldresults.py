@@ -124,6 +124,14 @@ def _read(user, chat):
     return st
 
 
+def last_count(user, chat):
+    """The chat's last known count of tokens (from the model server's answer), or None."""
+    try:
+        return int(_read(user, chat).get("room") or 0) or None if _ok(chat) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def _has_notebook(user, chat):
     return os.path.isfile(os.path.join(nbcore.nb_dir(user, chat), "meta.json"))
 
