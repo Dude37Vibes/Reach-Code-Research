@@ -556,15 +556,24 @@ namespace ReachSetup
         static bool Exists(string path) { return Directory.Exists(path) || File.Exists(path); }
         static void Delete(string path) { if (Directory.Exists(path)) Directory.Delete(path, true); else if (File.Exists(path)) File.Delete(path); }
 
-        static void Move(string from, string to)
+        void Move(string from, string to)
         {
-            // a program that was just stopped can hold its files a moment longer
+            // a program of Reach that was just stopped can hold its files a moment longer; another program that holds them
+            // won't let go by itself, so the exchange stops at once and names it
+            var target = from.EndsWith(".new") ? to : from;
             for (int i = 0; ; i++)
                 try { if (Directory.Exists(from)) Directory.Move(from, to); else File.Move(from, to); return; }
                 catch (Exception e)
                 {
                     if (!(e is IOException || e is UnauthorizedAccessException)) throw;
-                    if (i >= 60) throw new IOException("Couldn't replace " + (from.EndsWith(".new") ? to : from) + " (" + e.Message.TrimEnd('.') + "). Is another program using it?", e);
+                    if (i % 10 == 0)
+                    {
+                        var others = Holders.Others(from, O.Home);
+                        if (others.Count > 0)
+                            throw new IOException("Couldn't replace " + target + " (" + string.Join(", ", others) + (others.Count == 1 ? " has" : " have") +
+                                                  " a file of it open). Close " + (others.Count == 1 ? "that program" : "those programs") + " and try again.", e);
+                    }
+                    if (i >= 60) throw new IOException("Couldn't replace " + target + " (" + e.Message.TrimEnd('.') + "). Is another program using it?", e);
                     Thread.Sleep(500);
                 }
         }
@@ -859,6 +868,71 @@ namespace ReachSetup
     }
 
     // ======================================================================================== the window
+    /// <summary>Which programs have files of a folder (or a file) open, by Windows' Restart Manager.</summary>
+    static class Holders
+    {
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct RmUniqueProcess { public int ProcessId; public System.Runtime.InteropServices.ComTypes.FILETIME StartTime; }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        struct RmProcessInfo
+        {
+            public RmUniqueProcess Process;
+            [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 256)] public string AppName;
+            [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 64)] public string ServiceName;
+            public int AppType; public uint AppStatus; public uint SessionId;
+            [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)] public bool Restartable;
+        }
+
+        [System.Runtime.InteropServices.DllImport("rstrtmgr.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern int RmStartSession(out uint session, int flags, System.Text.StringBuilder key);
+        [System.Runtime.InteropServices.DllImport("rstrtmgr.dll")]
+        static extern int RmEndSession(uint session);
+        [System.Runtime.InteropServices.DllImport("rstrtmgr.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern int RmRegisterResources(uint session, uint files, string[] names, uint apps, RmUniqueProcess[] procs, uint services, string[] serviceNames);
+        [System.Runtime.InteropServices.DllImport("rstrtmgr.dll")]
+        static extern int RmGetList(uint session, out uint needed, ref uint count, [System.Runtime.InteropServices.In, System.Runtime.InteropServices.Out] RmProcessInfo[] info, ref uint reasons);
+
+        /// <summary>Programs outside Reach's own folder (home) that have a file of path open, as "name (process id)". Empty when
+        /// there are none, when only Reach's own programs hold them (they are stopping), or when Windows can't tell.</summary>
+        public static List<string> Others(string path, string home)
+        {
+            var found = new List<string>();
+            try
+            {
+                var files = Directory.Exists(path) ? Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories).Take(20000).ToArray() : new[] { path };
+                if (files.Length == 0) return found;
+                uint session;
+                if (RmStartSession(out session, 0, new System.Text.StringBuilder(64)) != 0) return found;
+                try
+                {
+                    if (RmRegisterResources(session, (uint)files.Length, files, 0, null, 0, null) != 0) return found;
+                    uint needed, count = 0, reasons = 0;
+                    var info = new RmProcessInfo[0];
+                    int r = RmGetList(session, out needed, ref count, info, ref reasons);
+                    if (r == 234 && needed > 0)         // ERROR_MORE_DATA: now with room for them
+                    {
+                        info = new RmProcessInfo[needed]; count = needed;
+                        r = RmGetList(session, out needed, ref count, info, ref reasons);
+                    }
+                    if (r != 0) return found;
+                    var root = Path.GetFullPath(home).TrimEnd('\\') + "\\";
+                    foreach (var p in info.Take((int)count))
+                    {
+                        if (p.Process.ProcessId == Process.GetCurrentProcess().Id) continue;
+                        string exe = null;
+                        try { using (var pr = Process.GetProcessById(p.Process.ProcessId)) exe = pr.MainModule.FileName; } catch (Exception) { }
+                        if (exe == null || exe.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue;      // Reach's own, or can't tell: wait as before
+                        found.Add((string.IsNullOrEmpty(p.AppName) ? Path.GetFileName(exe) : p.AppName) + " (" + p.Process.ProcessId + ")");
+                    }
+                }
+                finally { RmEndSession(session); }
+            }
+            catch (Exception) { }
+            return found.Distinct().ToList();
+        }
+    }
+
     public class SetupForm : Form
     {
         readonly Panel body = new Panel { Dock = DockStyle.Fill, Padding = new Padding(24, 16, 24, 8) };

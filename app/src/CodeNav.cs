@@ -240,6 +240,8 @@ namespace ReachCode
                 var psi = new ProcessStartInfo(exe, "server") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = project };
                 var own = Paths.Dir(Path.Combine(Path.GetDirectoryName(exe), "data"));          // its cache stays in the add-on's folder
                 psi.EnvironmentVariables["LOCALAPPDATA"] = own; psi.EnvironmentVariables["XDG_CACHE_HOME"] = own;
+                // with LOCALAPPDATA moved, the Windows Python manager ("python.exe" in WindowsApps) would find no Python and install one
+                psi.EnvironmentVariables["PATH"] = string.Join(";", (psi.EnvironmentVariables["PATH"] ?? "").Split(';').Where(x => x.IndexOf("WindowsApps", StringComparison.OrdinalIgnoreCase) < 0));
                 p = Process.Start(psi);
                 p.ErrorDataReceived += (s, e) => { };
                 p.BeginErrorReadLine();

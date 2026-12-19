@@ -25,6 +25,7 @@ import citecheck
 import depth
 import leakguard
 import nbcore
+import oldresults
 import paths
 
 FILE = os.path.join(paths.DATA, "replies.json")     # replies that go on without their page: they outlive a restart
@@ -876,6 +877,7 @@ def _ask(run):
     msgs, d = obj["messages"], None
     G.block_page_tool_results(obj)
     chatcontext.trim_reasoning(msgs, False)
+    short = oldresults.shorten(user, chat, msgs, obj.get("tools"))      # the copy sent; run.body keeps every result whole
     if msgs[-1].get("role") == "tool":
         try:
             G.turn_seen(user, chat, msgs)
@@ -890,7 +892,7 @@ def _ask(run):
     try:
         with G.ModelUse(_label(user), None, "chat") as use:
             run.use = use
-            conn.request("POST", "/v1/chat/completions", body=json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace"),
+            conn.request("POST", "/v1/chat/completions", body=json.dumps({**obj, "messages": short} if short else obj, ensure_ascii=False).encode("utf-8", "replace"),
                          headers={"Content-Type": "application/json", "Origin": G.UPSTREAM_ORIGIN, **G.model_auth()})
             r = conn.getresponse()
             if r.status != 200:
@@ -900,6 +902,7 @@ def _ask(run):
                 live.feed(data)
             if not live.whole or live.error:
                 raise OSError(f"its answer ended early ({live.error})")
+            oldresults.noted(user, chat, msgs, live.room)
     except (OSError, http.client.HTTPException, ValueError) as e:
         if not run.halt:
             G.log("a reply without its page: the model server:", type(e).__name__, e)

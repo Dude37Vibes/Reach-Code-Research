@@ -134,19 +134,42 @@
     document.execCommand('insertText', false, all);
   }
   // An example from the help page. It waits until the message has been sent (the address then names the chat) or two
-  // minutes have passed, because reach.js may load the page once more right after the start.
+  // minutes have passed, because reach.js may load the page once more right after the start. Once it has been in the box,
+  // a box without it (cleared, changed, or another chat opened) means the user is done with it: it isn't put in again.
   function takeExample() {
     let p = null;
     try { p = JSON.parse(sessionStorage.getItem(KEY) || 'null'); } catch (e) { p = null; }
     if (!p) return;
     const drop = () => { try { sessionStorage.removeItem(KEY); } catch (e) { /* nothing to drop */ } };
     if (typeof p.text !== 'string' || !p.text.trim() || !(Date.now() - p.at < KEEP_MS && Date.now() >= p.at - 5000) || chatId()) { drop(); return; }
-    let tries = 0;
-    const t = setInterval(() => {
-      if (chatId() || Date.now() - p.at > KEEP_MS) { clearInterval(t); drop(); return; }
-      if (tries < 0) return;                           // put in already: only waiting for the send
+    let tries = 0, seen = false, watch = null, t = 0;
+    const end = () => { clearInterval(t); if (watch) watch.disconnect(); removeEventListener('pagehide', look); drop(); };
+    // at once when the box changes: reach.js loads the page again as soon as the box is empty, before a timer would come
+    function look() {
       const box = mainBox();
-      if (box) { put(box, p.text); tries = -1; } else if (++tries > 80) { clearInterval(t); drop(); }   // no box in 20 seconds
+      if (box && boxText(box).includes(p.text.trim())) seen = true;
+      else if (seen) { end(); scrub(); addEventListener('pagehide', scrub); }      // also what the page writes when it goes (beforeunload)
+    }
+    // the chat page (SvelteKit) keeps the box's state of each page in this tab and puts it back when that page is loaded again
+    function scrub() {
+      try {
+        const k = 'sveltekit:snapshot', s = JSON.parse(sessionStorage.getItem(k) || 'null'), w = JSON.stringify(p.text.trim()).slice(1, -1);
+        if (!s || typeof s !== 'object') return;
+        const old = Object.keys(s).filter((i) => JSON.stringify(s[i]).includes(w));
+        old.forEach((i) => delete s[i]);
+        if (old.length) sessionStorage.setItem(k, JSON.stringify(s));
+      } catch (e) { /* nothing kept to take it out of */ }
+    }
+    t = setInterval(() => {
+      if (chatId() || Date.now() - p.at > KEEP_MS) { end(); return; }
+      const box = mainBox();
+      if (tries < 0) { look(); return; }               // put in already: waiting for the send, or for the user to take it out
+      if (box) {
+        put(box, p.text); tries = -1;
+        watch = new MutationObserver(look);
+        watch.observe(box.closest('form') || document.body, { childList: true, characterData: true, subtree: true });
+        addEventListener('pagehide', look);
+      } else if (++tries > 80) end();                  // no box in 20 seconds
     }, 250);
   }
 

@@ -18,6 +18,7 @@ import afterpage
 import reachdata  # noqa: E402
 import watch  # noqa: E402  (scheduled tasks that watch a page or a topic)
 import replies  # noqa: E402  (a reply goes on when its page goes or opens another chat)
+import oldresults  # noqa: E402  (old search results and pages shrink to their links to make room)
 import citecheck  # noqa: E402  (which of an answer's sources were really read)
 import pace  # noqa: E402
 import pagecheck  # noqa: E402  (the chat page self-test)
@@ -1750,6 +1751,7 @@ ACCOUNT_LOCK_SECONDS = 15 * 60
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "Reach"
+    _whole = None       # oldresults.py: the request with every result whole, for the checks, when the one sent was shortened
     _reply = _call = _relay = None      # replies.py: set by replies.proxy only; the research tool's key route calls proxy directly
 
     def log_message(self, fmt, *args):  # quiet: only errors are printed
@@ -2482,18 +2484,26 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         first_text = next((_text_of(m.get("content")) for m in msgs if isinstance(m, dict) and m.get("role") == "user"), "")
         extra = self.chat_context(user, chat, client, first_text if client == "chat" else None)
         block = chatcontext.coding_block(obj) + ("\n\n=== Reach: this account and chat ===\n" + extra if extra else "")
-        if not block:
-            return json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace") if trimmed else body      # half an emoji can't be encoded
-        if msgs and msgs[0].get("role") == "system":
-            c = msgs[0].get("content")
-            if isinstance(c, list):
-                c = c + [{"type": "text", "text": block}]
+        if block:
+            if msgs and msgs[0].get("role") == "system":
+                c = msgs[0].get("content")
+                if isinstance(c, list):
+                    c = c + [{"type": "text", "text": block}]
+                else:
+                    c = (c or "") + block
+                msgs[0]["content"] = c
             else:
-                c = (c or "") + block
-            msgs[0]["content"] = c
-        else:
-            msgs.insert(0, {"role": "system", "content": block.strip()})
-        return json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace")
+                msgs.insert(0, {"role": "system", "content": block.strip()})
+            trimmed = True
+        # only the copy for the model server is shortened: the checks, the stored chat and a reply that goes on keep the whole
+        short = oldresults.shorten(user, chat, msgs, obj.get("tools"), wants_summary(msgs)) if client == "chat" else None
+        if not trimmed and not short:
+            return body
+        whole = json.dumps(obj, ensure_ascii=False).encode("utf-8", "replace")      # half an emoji can't be encoded
+        if not short:
+            return whole
+        self._whole = whole
+        return json.dumps({**obj, "messages": short}, ensure_ascii=False).encode("utf-8", "replace")
 
     # ---------- attached Office files ----------
     def convert_upload(self, user, query):
@@ -3064,14 +3074,14 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
         if body is not None:
             headers["Content-Length"] = str(len(body))
         use = None
-        self._check_ctx = None
+        self._check_ctx = self._whole = None
         if self.command == "POST" and url.path in MODEL_PATHS and body and not service:
             # project instructions, memory and skills; and only the tools this chat needs
             body = self.add_context(body, user, chat, client)
             headers["Content-Length"] = str(len(body))
             if chat and re.fullmatch(r"[A-Za-z0-9-]{8,80}", chat):
                 try:   # the turn for the repeat check, the user's words for the notebook, and the answer checks
-                    msgs = json.loads(body).get("messages") or []
+                    msgs = json.loads(self._whole or body).get("messages") or []
                     summary = wants_summary(msgs)     # the page's own request, not a question of the user
                     if not summary:
                         turn_seen(user, chat, msgs)
@@ -3115,7 +3125,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                      f"the Reach App ({user}{' on ' + pc if pc else ''})" if client == "code" else f"a chat ({user})")
             use = ModelUse(label, None if service else self.session_token(), "research" if service else client).__enter__()
         try:
-            if use and replies.sent(self, user, chat, body, headers, use):
+            if use and replies.sent(self, user, chat, self._whole or body, headers, use):
                 return
             return self._proxy(user, url, body, headers, tool, params, chat, use)
         finally:
@@ -3304,6 +3314,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
             ctx = getattr(self, "_check_ctx", None)
             if ctx and r.status == 200 and "json" in ctype and not (r.getheader("Content-Encoding") or ""):
                 raw = upstream(r.read)
+                oldresults.noted(ctx[0], ctx[1], ctx[2], oldresults.room_of([raw]))
                 try:
                     j = json.loads(raw)
                     msg = j["choices"][0]["message"]
@@ -3390,6 +3401,7 @@ iframe{{flex:1;border:0;width:100%;background:#fff}}</style></head>
                     pass
             ctx = getattr(self, "_check_ctx", None)
             if ctx and r.status < 400:
+                oldresults.noted(ctx[0], ctx[1], ctx[2], oldresults.room_of(b"".join(captured[-8:]).split(b"\n")))
                 try:   # F4/F5 marks, after the answer has gone out unchanged
                     answer, calls_now = answer_from_response(b"".join(captured).decode("utf-8", "replace"))
                     if answer.strip() and not calls_now:
@@ -3446,6 +3458,7 @@ def valid_name(name):
 
 
 replies.setup(sys.modules[__name__])
+oldresults.setup(sys.modules[__name__])
 
 
 def main():
